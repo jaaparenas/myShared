@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="assets/icon.svg" alt="myshared logo" width="112" height="112" />
+<img src="assets/icon.svg" alt="myShared logo" width="112" height="112" />
 
-# myshared
+# myShared
 
 **Private chat & file sharing, with no servers in between.**<br/>
 **Chat y archivos en privado, sin servidores de por medio.**
@@ -23,9 +23,9 @@
 
 ## 🇬🇧 English
 
-### What is myshared?
+### What is myShared?
 
-**myshared is a desktop messenger where your conversation lives on your
+**myShared is a desktop messenger where your conversation lives on your
 friends' computers and nowhere else.**
 
 Most chat and file-sharing apps work the same way: you send a message or a
@@ -34,7 +34,7 @@ from there. Even when the content is encrypted, a third party still holds
 your data, knows who you talk to and when, and decides how long everything is
 kept.
 
-myshared takes a different path. **There is no myshared server. There are no
+myShared takes a different path. **There is no myShared server. There are no
 accounts. There is no database. There is no cloud.** One person opens a room
 on their own computer and becomes its temporary *host*. They get an
 **invite code**, send it to whoever they want by any channel, and those
@@ -95,9 +95,9 @@ flowchart LR
 
 ### 🔒 Privacy and security — the honest version
 
-We want you to understand exactly what myshared does and does not protect:
+We want you to understand exactly what myShared does and does not protect:
 
-- **No myshared server exists.** We don't run any infrastructure. Nobody can
+- **No myShared server exists.** We don't run any infrastructure. Nobody can
   hand over your chats because nobody has them.
 - **Encryption:** all traffic is encrypted with TLS 1.3 over QUIC (via
   [iroh](https://iroh.computer)). Each computer is identified by an Ed25519
@@ -210,7 +210,7 @@ npm run tauri dev
 ```
 
 The first build compiles everything and can take a few minutes. After that the
-myshared window opens.
+myShared window opens.
 
 #### 3. Build an installer for your system (optional)
 
@@ -219,10 +219,10 @@ cd myShared/app
 npm run tauri build
 ```
 
-Installers appear in `myshared/target/release/bundle/` (`msi`/`nsis` on
+Installers appear in `myShared/target/release/bundle/` (`msi`/`nsis` on
 Windows, `dmg`/`macos` on macOS, `deb`/`rpm`/`appimage` on Linux).
 
-### 🚀 Using myshared
+### 🚀 Using myShared
 
 1. **Pick a nickname** on the welcome screen.
 2. **Host:** press **Create a room**, then **Invite** (👤+) → **Copy** and send
@@ -236,7 +236,7 @@ Windows, `dmg`/`macos` on macOS, `deb`/`rpm`/`appimage` on Linux).
    app, the room ends for everyone and all messages disappear.
 
 > 🔥 **Firewall:** the first time you host, Windows or macOS may ask whether
-> myshared can accept connections. Allow it, otherwise guests may only be able
+> myShared can accept connections. Allow it, otherwise guests may only be able
 > to connect through relays (slower).
 
 ### 🧰 Command-line client
@@ -275,7 +275,7 @@ docs/         Specification, architecture, protocol, UI spec, tasks
 Make sure the host's app is still open and the code was copied completely.
 Strict corporate networks can block UDP entirely; try another network. If the
 connection works but is slow, it is probably going through a relay — allowing
-myshared in the host's firewall usually enables a direct connection.
+myShared in the host's firewall usually enables a direct connection.
 </details>
 
 <details>
@@ -302,9 +302,9 @@ your `Downloads/myshared/` folder.
 
 ## 🇪🇸 Español
 
-### ¿Qué es myshared?
+### ¿Qué es myShared?
 
-**myshared es una aplicación de mensajería de escritorio en la que tu
+**myShared es una aplicación de mensajería de escritorio en la que tu
 conversación vive en los ordenadores de tus amigos y en ningún otro sitio.**
 
 Casi todas las apps de chat y de envío de archivos funcionan igual: mandas un
@@ -313,7 +313,7 @@ descargan desde allí. Aunque el contenido vaya cifrado, un tercero sigue
 teniendo tus datos, sabe con quién hablas y cuándo, y decide cuánto tiempo se
 conserva todo.
 
-myshared toma otro camino. **No existe ningún servidor de myshared. No hay
+myShared toma otro camino. **No existe ningún servidor de myShared. No hay
 cuentas. No hay base de datos. No hay nube.** Una persona abre una sala en su
 propio ordenador y se convierte en su *anfitrión* temporal. Recibe un
 **código de invitación**, lo envía a quien quiera por el medio que prefiera, y
@@ -378,9 +378,9 @@ flowchart LR
 
 ### 🔒 Privacidad y seguridad, sin letra pequeña
 
-Queremos que entiendas exactamente qué protege myshared y qué no:
+Queremos que entiendas exactamente qué protege myShared y qué no:
 
-- **No existe ningún servidor de myshared.** No operamos infraestructura.
+- **No existe ningún servidor de myShared.** No operamos infraestructura.
   Nadie puede entregar tus chats porque nadie los tiene.
 - **Cifrado:** todo el tráfico va cifrado con TLS 1.3 sobre QUIC (mediante
   [iroh](https://iroh.computer)). Cada equipo se identifica con una clave
@@ -494,7 +494,7 @@ npm run tauri dev
 ```
 
 La primera compilación construye todo y puede tardar unos minutos. Después se
-abre la ventana de myshared.
+abre la ventana de myShared.
 
 #### 3. Genera un instalador para tu sistema (opcional)
 
@@ -503,7 +503,7 @@ cd myShared/app
 npm run tauri build
 ```
 
-Los instaladores aparecen en `myshared/target/release/bundle/` (`msi`/`nsis`
+Los instaladores aparecen en `myShared/target/release/bundle/` (`msi`/`nsis`
 en Windows, `dmg`/`macos` en macOS, `deb`/`rpm`/`appimage` en Linux).
 
 ### 🚀 Cómo se usa
@@ -521,7 +521,7 @@ en Windows, `dmg`/`macos` en macOS, `deb`/`rpm`/`appimage` en Linux).
    mensajes desaparecen.
 
 > 🔥 **Cortafuegos:** la primera vez que crees una sala, Windows o macOS pueden
-> preguntar si myshared puede aceptar conexiones. Permítelo; si no, los
+> preguntar si myShared puede aceptar conexiones. Permítelo; si no, los
 > invitados quizá solo puedan conectarse a través de relays (más lento).
 
 ### 🧰 Cliente de terminal
@@ -560,7 +560,7 @@ docs/         Especificación, arquitectura, protocolo, interfaz, tareas
 Comprueba que la app del anfitrión sigue abierta y que el código se copió
 entero. Algunas redes corporativas bloquean UDP por completo; prueba con otra
 red. Si la conexión funciona pero va lenta, probablemente pasa por un relay:
-permitir myshared en el cortafuegos del anfitrión suele habilitar la conexión
+permitir myShared en el cortafuegos del anfitrión suele habilitar la conexión
 directa.
 </details>
 
