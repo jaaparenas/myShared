@@ -3,13 +3,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 import { api } from "../api";
-import { Avatar } from "../components/Avatar";
 import { ChatHeader } from "../components/ChatHeader";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { InviteDialog } from "../components/InviteDialog";
+import { MembersPanel } from "../components/MembersPanel";
 import { Composer } from "../components/Composer";
 import { DropOverlay } from "../components/DropOverlay";
 import { MessageList } from "../components/MessageList";
 import { useT } from "../i18n";
-import { avatarColor } from "../lib/avatar";
 import { newClientMsgId } from "../lib/ids";
 import { useSendText, useStore } from "../store/StoreContext";
 import type { PendingItem } from "../store/reducer";
@@ -27,6 +28,8 @@ export function ChatScreen() {
   const t = useT();
   const sendText = useSendText();
   const [membersOpen, setMembersOpen] = useState(true);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [leaveOpen, setLeaveOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const draggingRef = useRef(false);
 
@@ -161,9 +164,9 @@ export function ChatScreen() {
         memberCount={members.length}
         isHost={isHost}
         membersOpen={membersOpen}
-        onInvite={() => undefined}
+        onInvite={() => setInviteOpen(true)}
         onToggleMembers={() => setMembersOpen((open) => !open)}
-        onLeave={() => undefined}
+        onLeave={() => setLeaveOpen(true)}
       />
 
       <div className="chat__body">
@@ -181,31 +184,33 @@ export function ChatScreen() {
         />
 
         {membersOpen ? (
-          <aside className="members" aria-label={t("members.title", { n: members.length })}>
-            <h2 className="members__title">{t("members.title", { n: members.length })}</h2>
-            <ul className="members__list">
-              {members.map((member) => (
-                <li className="members__item" key={member.id}>
-                  <Avatar id={member.id} nickname={member.nickname} />
-                  <span className="members__name" style={{ color: avatarColor(member.id) }}>
-                    {member.nickname}
-                  </span>
-                  {member.isHost ? (
-                    <span className="members__tag">{t("members.host")}</span>
-                  ) : null}
-                  {member.id === me ? (
-                    <span className="members__tag">{t("members.you")}</span>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-          </aside>
+          <MembersPanel
+            members={members}
+            me={me}
+            onClose={() => setMembersOpen(false)}
+          />
         ) : null}
       </div>
 
       <Composer lang={lang} onAttach={() => void pickFiles()} />
 
       <DropOverlay visible={dragging} />
+
+      {inviteOpen ? (
+        <InviteDialog ticket={state.roomInfo?.ticket ?? ""} onClose={() => setInviteOpen(false)} />
+      ) : null}
+
+      {leaveOpen ? (
+        <ConfirmDialog
+          title={isHost ? t("confirm.closeRoomTitle") : t("confirm.leaveTitle")}
+          body={isHost ? t("confirm.closeRoom") : t("confirm.leave")}
+          onCancel={() => setLeaveOpen(false)}
+          onConfirm={() => {
+            setLeaveOpen(false);
+            void api.leaveRoom().catch(() => undefined);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

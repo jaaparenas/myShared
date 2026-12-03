@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { api } from "./api";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Toasts } from "./components/Toasts";
-import { LangContext, detectLang, type Lang } from "./i18n";
+import { LangContext, detectLang, translate, type Lang } from "./i18n";
 import { ChatScreen } from "./screens/ChatScreen";
 import { ConnectingScreen } from "./screens/ConnectingScreen";
 import { EndedScreen } from "./screens/EndedScreen";
@@ -11,8 +13,9 @@ import { StoreProvider, useStore } from "./store/StoreContext";
 import { isCommandError, type RoomInfo } from "./types";
 
 function Shell() {
-  const { state, dispatch } = useStore();
+  const { state, dispatch, stateRef } = useStore();
   const [lang, setLangState] = useState<Lang>(() => detectLang());
+  const [closeRequest, setCloseRequest] = useState(false);
   const cancelRef = useRef(false);
 
   useEffect(() => {
@@ -27,6 +30,27 @@ function Shell() {
         // Without app_info the app still works with defaults.
       });
   }, [dispatch]);
+
+  // Ask before closing the window while in a room (docs/UI.md §6).
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void getCurrentWindow()
+      .onCloseRequested((event) => {
+        if (stateRef.current.screen !== "chat") return;
+        event.preventDefault();
+        setCloseRequest(true);
+      })
+      .then((un) => {
+        if (cancelled) un();
+        else unlisten = un;
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [stateRef]);
 
   const setLang = useCallback((next: Lang) => {
     try {
@@ -104,6 +128,27 @@ function Shell() {
         <EndedScreen
           reason={state.closedReason}
           onBack={() => dispatch({ type: "backToStart" })}
+        />
+      ) : null}
+
+      {closeRequest ? (
+        <ConfirmDialog
+          title={translate(
+            lang,
+            state.roomInfo?.isHost ? "confirm.closeRoomTitle" : "confirm.leaveTitle",
+          )}
+          body={translate(
+            lang,
+            state.roomInfo?.isHost ? "confirm.closeRoom" : "confirm.leave",
+          )}
+          onCancel={() => setCloseRequest(false)}
+          onConfirm={() => {
+            setCloseRequest(false);
+            void (async () => {
+              await api.leaveRoom().catch(() => undefined);
+              await getCurrentWindow().destroy();
+            })();
+          }}
         />
       ) : null}
 
