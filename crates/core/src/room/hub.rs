@@ -1,4 +1,705 @@
-//! Minimal hub placeholder: replaced by the real actor in T21.
+//! Hub actor: all room state lives in one task (`docs/ARCHITECTURE.md` §3.4).
+#![allow(dead_code)] // wired into the host connection tasks from T22 on
 
-/// Commands the room sends to the hub actor (host only).
-pub(crate) enum HubCmd {}
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Duration;
+
+use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::oneshot;
+
+use crate::error::ErrorCode;
+use crate::limits::{HISTORY_LEN, HOST_MEMBER_ID, MAX_MEMBERS};
+use crate::proto::messages::{
+    ChatMessage, ClientMsg, FileId, FileMeta, MemberId, MemberInfo, MessageBody, MessageId,
+    ServerMsg,
+};
+use crate::room::bucket::TokenBucket;
+use crate::util::{normalize_nickname, normalize_text, now_ms, valid_client_msg_id};
+
+pub(crate) enum Outbound {
+    Local(UnboundedSender<ServerMsg>),
+    Remote(mpsc::Sender<ServerMsg>),
+}
+
+pub(crate) struct MemberSlot {
+    pub info: MemberInfo,
+    pub outbound: Outbound,
+    pub conn: Option<iroh::endpoint::Connection>,
+    pub bucket: TokenBucket,
+}
+
+pub(crate) struct FileEntry {
+    pub owner: MemberId,
+    pub meta: FileMeta,
+    pub gone: bool,
+}
+
+pub(crate) struct RelayEntry {
+    pub requester: MemberId,
+    pub req_id: u64,
+    pub owner: MemberId,
+    pub file_id: FileId,
+    pub index: u64,
+    pub created: tokio::time::Instant,
+}
+
+#[allow(dead_code)] // used from T33 on
+pub(crate) enum RelayTarget {
+    /// Forward to a guest: open a uni stream on `conn` with id = req_id.
+    Remote {
+        conn: iroh::endpoint::Connection,
+        req_id: u64,
+        index: u64,
+        chunk_len: usize,
+    },
+    /// The host itself requested it: read the whole chunk and deliver to host_downloads.
+    Local {
+        req_id: u64,
+        index: u64,
+        chunk_len: usize,
+    },
+}
+
+#[allow(dead_code)] // file/chunk arms are wired in M3
+pub(crate) enum HubCmd {
+    Join {
+        nickname: String,
+        conn: iroh::endpoint::Connection,
+        outbound: mpsc::Sender<ServerMsg>,
+        reply: oneshot::Sender<Result<MemberId, ErrorCode>>,
+    },
+    FromMember {
+        member: MemberId,
+        msg: ClientMsg,
+    },
+    MemberGone {
+        member: MemberId,
+    },
+    TakeRelay {
+        relay_id: u64,
+        owner: MemberId,
+        reply: oneshot::Sender<Option<RelayTarget>>,
+    },
+    DirectDone {
+        requester: MemberId,
+        req_id: u64,
+        error: Option<ErrorCode>,
+    },
+    Tick,
+    Close {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+pub(crate) struct HubState {
+    pub secret: [u8; 32],
+    pub members: BTreeMap<MemberId, MemberSlot>,
+    pub next_member_id: MemberId,
+    pub history: VecDeque<ChatMessage>,
+    pub next_message_id: MessageId,
+    pub files: HashMap<FileId, FileEntry>,
+    pub next_file_id: FileId,
+    pub relays: HashMap<u64, RelayEntry>,
+    pub next_relay_id: u64,
+    pub direct_inflight: HashMap<MemberId, usize>,
+    pub closed: bool,
+}
+
+impl HubState {
+    pub fn new(
+        secret: [u8; 32],
+        host_nickname: String,
+        host_outbound: UnboundedSender<ServerMsg>,
+    ) -> Self {
+        let host = MemberInfo {
+            id: HOST_MEMBER_ID,
+            nickname: host_nickname,
+            is_host: true,
+            joined_at: now_ms(),
+        };
+        let welcome = ServerMsg::Welcome {
+            you: HOST_MEMBER_ID,
+            members: vec![host.clone()],
+            history: Vec::new(),
+            gone_files: Vec::new(),
+        };
+        let _ = host_outbound.send(welcome);
+        let mut members = BTreeMap::new();
+        members.insert(
+            HOST_MEMBER_ID,
+            MemberSlot {
+                info: host,
+                outbound: Outbound::Local(host_outbound),
+                conn: None,
+                bucket: TokenBucket::new(),
+            },
+        );
+        Self {
+            secret,
+            members,
+            next_member_id: HOST_MEMBER_ID + 1,
+            history: VecDeque::new(),
+            next_message_id: 1,
+            files: HashMap::new(),
+            next_file_id: 1,
+            relays: HashMap::new(),
+            next_relay_id: 1,
+            direct_inflight: HashMap::new(),
+            closed: false,
+        }
+    }
+
+    fn take_token(&mut self, member: MemberId) -> bool {
+        match self.members.get_mut(&member) {
+            Some(slot) => slot.bucket.try_take(),
+            None => false,
+        }
+    }
+
+    /// Sends one message; returns the member id when its queue is unusable.
+    fn send_to(&mut self, member: MemberId, msg: ServerMsg) -> Option<MemberId> {
+        let slot = self.members.get(&member)?;
+        match &slot.outbound {
+            Outbound::Local(tx) => {
+                let _ = tx.send(msg);
+                None
+            }
+            Outbound::Remote(tx) => match tx.try_send(msg) {
+                Ok(()) => None,
+                Err(mpsc::error::TrySendError::Full(_))
+                | Err(mpsc::error::TrySendError::Closed(_)) => Some(member),
+            },
+        }
+    }
+
+    fn broadcast(&mut self, msg: ServerMsg, deferred: &mut Vec<MemberId>) {
+        let ids: Vec<MemberId> = self.members.keys().copied().collect();
+        for id in ids {
+            if let Some(dead) = self.send_to(id, msg.clone()) {
+                deferred.push(dead);
+            }
+        }
+    }
+
+    fn broadcast_except(&mut self, skip: MemberId, msg: ServerMsg, deferred: &mut Vec<MemberId>) {
+        let ids: Vec<MemberId> = self.members.keys().copied().collect();
+        for id in ids {
+            if id == skip {
+                continue;
+            }
+            if let Some(dead) = self.send_to(id, msg.clone()) {
+                deferred.push(dead);
+            }
+        }
+    }
+
+    fn send_error(
+        &mut self,
+        member: MemberId,
+        code: ErrorCode,
+        client_msg_id: Option<String>,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        if let Some(dead) = self.send_to(
+            member,
+            ServerMsg::Error {
+                code,
+                client_msg_id,
+            },
+        ) {
+            deferred.push(dead);
+        }
+    }
+
+    fn protocol_violation(&mut self, member: MemberId, deferred: &mut Vec<MemberId>) {
+        if let Some(conn) = self.members.get(&member).and_then(|s| s.conn.as_ref()) {
+            conn.close(2u32.into(), b"protocol");
+        }
+        deferred.push(member);
+    }
+
+    fn push_history(&mut self, msg: ChatMessage) {
+        self.history.push_back(msg);
+        while self.history.len() > HISTORY_LEN {
+            self.history.pop_front();
+        }
+    }
+
+    fn join(
+        &mut self,
+        nickname: String,
+        conn: iroh::endpoint::Connection,
+        outbound: mpsc::Sender<ServerMsg>,
+        deferred: &mut Vec<MemberId>,
+    ) -> Result<MemberId, ErrorCode> {
+        if self.closed {
+            return Err(ErrorCode::NotInRoom);
+        }
+        let nick = normalize_nickname(&nickname).ok_or(ErrorCode::BadNickname)?;
+        if self.members.len() >= MAX_MEMBERS {
+            return Err(ErrorCode::RoomFull);
+        }
+        let id = self.next_member_id;
+        let info = MemberInfo {
+            id,
+            nickname: nick,
+            is_host: false,
+            joined_at: now_ms(),
+        };
+        let mut members: Vec<MemberInfo> = self.members.values().map(|s| s.info.clone()).collect();
+        members.push(info.clone());
+        let welcome = ServerMsg::Welcome {
+            you: id,
+            members,
+            history: self.history.iter().cloned().collect(),
+            gone_files: self
+                .files
+                .iter()
+                .filter(|(_, e)| e.gone)
+                .map(|(f, _)| *f)
+                .collect(),
+        };
+        outbound
+            .try_send(welcome)
+            .map_err(|_| ErrorCode::Internal)?;
+        self.next_member_id = id + 1;
+        self.members.insert(
+            id,
+            MemberSlot {
+                info: info.clone(),
+                outbound: Outbound::Remote(outbound),
+                conn: Some(conn),
+                bucket: TokenBucket::new(),
+            },
+        );
+        self.broadcast_except(id, ServerMsg::MemberJoined { member: info }, deferred);
+        tracing::info!(target: "myshared::hub", member = id, "member joined");
+        Ok(id)
+    }
+
+    fn on_member_msg(&mut self, member: MemberId, msg: ClientMsg, deferred: &mut Vec<MemberId>) {
+        if !self.members.contains_key(&member) {
+            return;
+        }
+        match msg {
+            ClientMsg::SendText {
+                client_msg_id,
+                text,
+            } => self.on_send_text(member, client_msg_id, text, deferred),
+            ClientMsg::SetNickname { nickname } => self.on_set_nickname(member, nickname, deferred),
+            ClientMsg::Leave => self.remove_member(member, deferred),
+            // Keepalive is handled by the connection tasks.
+            ClientMsg::Ping { .. } | ClientMsg::Pong { .. } => {}
+            ClientMsg::Join { .. } => self.protocol_violation(member, deferred),
+            // File and chunk messages are implemented in M3.
+            _ => self.send_error(member, ErrorCode::Internal, None, deferred),
+        }
+    }
+
+    fn on_send_text(
+        &mut self,
+        member: MemberId,
+        client_msg_id: String,
+        text: String,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        if !valid_client_msg_id(&client_msg_id) {
+            self.protocol_violation(member, deferred);
+            return;
+        }
+        if !self.take_token(member) {
+            self.send_error(
+                member,
+                ErrorCode::RateLimited,
+                Some(client_msg_id),
+                deferred,
+            );
+            return;
+        }
+        let text = match normalize_text(&text) {
+            Ok(Some(t)) => t,
+            Ok(None) => return,
+            Err(code) => {
+                self.send_error(member, code, Some(client_msg_id), deferred);
+                return;
+            }
+        };
+        let Some(nick) = self.members.get(&member).map(|s| s.info.nickname.clone()) else {
+            return;
+        };
+        let msg = ChatMessage {
+            id: self.next_message_id,
+            from: member,
+            from_nickname: nick,
+            ts: now_ms(),
+            client_msg_id: Some(client_msg_id),
+            body: MessageBody::Text { text },
+        };
+        self.next_message_id += 1;
+        self.push_history(msg.clone());
+        self.broadcast(ServerMsg::Message { msg }, deferred);
+    }
+
+    fn on_set_nickname(
+        &mut self,
+        member: MemberId,
+        nickname: String,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        if !self.take_token(member) {
+            self.send_error(member, ErrorCode::RateLimited, None, deferred);
+            return;
+        }
+        let Some(nick) = normalize_nickname(&nickname) else {
+            self.send_error(member, ErrorCode::BadNickname, None, deferred);
+            return;
+        };
+        let Some(slot) = self.members.get_mut(&member) else {
+            return;
+        };
+        let old = std::mem::replace(&mut slot.info.nickname, nick);
+        let info = slot.info.clone();
+        self.broadcast(
+            ServerMsg::MemberUpdated {
+                member: info,
+                old_nickname: old,
+            },
+            deferred,
+        );
+    }
+
+    fn remove_member(&mut self, member: MemberId, deferred: &mut Vec<MemberId>) {
+        if member == HOST_MEMBER_ID {
+            return;
+        }
+        if self.members.remove(&member).is_none() {
+            return;
+        }
+        tracing::info!(target: "myshared::hub", member, "member left");
+        self.broadcast(ServerMsg::MemberLeft { member_id: member }, deferred);
+
+        let mut gone = Vec::new();
+        for (fid, entry) in self.files.iter_mut() {
+            if entry.owner == member && !entry.gone {
+                entry.gone = true;
+                gone.push(*fid);
+            }
+        }
+        gone.sort_unstable();
+        for file_id in gone {
+            self.broadcast(ServerMsg::FileGone { file_id }, deferred);
+        }
+
+        let owned: Vec<u64> = self
+            .relays
+            .iter()
+            .filter(|(_, r)| r.owner == member)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in owned {
+            if let Some(relay) = self.relays.remove(&id) {
+                let msg = ServerMsg::ChunkError {
+                    req_id: relay.req_id,
+                    code: ErrorCode::FileGone,
+                };
+                if let Some(dead) = self.send_to(relay.requester, msg) {
+                    deferred.push(dead);
+                }
+            }
+        }
+
+        let requested: Vec<u64> = self
+            .relays
+            .iter()
+            .filter(|(_, r)| r.requester == member)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in requested {
+            if let Some(relay) = self.relays.remove(&id) {
+                let msg = ServerMsg::CancelServe { relay_id: id };
+                if let Some(dead) = self.send_to(relay.owner, msg) {
+                    deferred.push(dead);
+                }
+            }
+        }
+        self.direct_inflight.remove(&member);
+    }
+
+    fn flush_disconnects(&mut self, mut deferred: Vec<MemberId>) {
+        let mut budget = MAX_MEMBERS * 2 + 8;
+        while let Some(id) = deferred.pop() {
+            if budget == 0 {
+                break;
+            }
+            budget -= 1;
+            if !self.members.contains_key(&id) {
+                continue;
+            }
+            if let Some(conn) = self.members.get(&id).and_then(|s| s.conn.clone()) {
+                conn.close(3u32.into(), b"slow");
+            }
+            let mut again = Vec::new();
+            self.remove_member(id, &mut again);
+            deferred.extend(again);
+        }
+    }
+
+    fn close(&mut self, deferred: &mut Vec<MemberId>) {
+        self.broadcast(ServerMsg::RoomClosed, deferred);
+        self.closed = true;
+    }
+
+    fn take_relay(&mut self, relay_id: u64, owner: MemberId) -> Option<RelayTarget> {
+        let entry = self.relays.get(&relay_id)?;
+        if entry.owner != owner {
+            return None;
+        }
+        // The relay target is built in T33.
+        self.relays.remove(&relay_id);
+        None
+    }
+
+    fn tick(&mut self, deferred: &mut Vec<MemberId>) {
+        let now = tokio::time::Instant::now();
+        let expired: Vec<u64> = self
+            .relays
+            .iter()
+            .filter(|(_, r)| now.duration_since(r.created) > crate::limits::CHUNK_TIMEOUT)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(relay) = self.relays.remove(&id) {
+                let msg = ServerMsg::ChunkError {
+                    req_id: relay.req_id,
+                    code: ErrorCode::Timeout,
+                };
+                if let Some(dead) = self.send_to(relay.requester, msg) {
+                    deferred.push(dead);
+                }
+            }
+        }
+    }
+}
+
+async fn run_hub(mut st: HubState, mut rx: mpsc::Receiver<HubCmd>) {
+    while let Some(cmd) = rx.recv().await {
+        let mut deferred: Vec<MemberId> = Vec::new();
+        match cmd {
+            HubCmd::Join {
+                nickname,
+                conn,
+                outbound,
+                reply,
+            } => {
+                let res = st.join(nickname, conn, outbound, &mut deferred);
+                let _ = reply.send(res);
+            }
+            HubCmd::FromMember { member, msg } => st.on_member_msg(member, msg, &mut deferred),
+            HubCmd::MemberGone { member } => st.remove_member(member, &mut deferred),
+            HubCmd::TakeRelay {
+                relay_id,
+                owner,
+                reply,
+            } => {
+                let _ = reply.send(st.take_relay(relay_id, owner));
+            }
+            HubCmd::DirectDone { .. } => {}
+            HubCmd::Tick => st.tick(&mut deferred),
+            HubCmd::Close { reply } => {
+                st.close(&mut deferred);
+                let _ = reply.send(());
+                st.flush_disconnects(deferred);
+                break;
+            }
+        }
+        st.flush_disconnects(deferred);
+        if st.closed {
+            break;
+        }
+    }
+}
+
+pub(crate) fn spawn_hub(
+    secret: [u8; 32],
+    host_nickname: String,
+    host_outbound: UnboundedSender<ServerMsg>,
+) -> (mpsc::Sender<HubCmd>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(4096);
+    let state = HubState::new(secret, host_nickname, host_outbound);
+
+    let tick_tx = tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            if tick_tx.send(HubCmd::Tick).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let handle = tokio::spawn(async move { run_hub(state, rx).await });
+    (tx, handle)
+}
+
+#[cfg(test)]
+impl HubState {
+    /// Test-only member with an in-memory outbound (no network).
+    fn insert_test_member(&mut self, nick: &str) -> (MemberId, mpsc::UnboundedReceiver<ServerMsg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let id = self.next_member_id;
+        self.next_member_id += 1;
+        self.members.insert(
+            id,
+            MemberSlot {
+                info: MemberInfo {
+                    id,
+                    nickname: nick.to_string(),
+                    is_host: false,
+                    joined_at: 0,
+                },
+                outbound: Outbound::Local(tx),
+                conn: None,
+                bucket: TokenBucket::new(),
+            },
+        );
+        (id, rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (HubState, mpsc::UnboundedReceiver<ServerMsg>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (HubState::new([0u8; 32], "Host".to_string(), tx), rx)
+    }
+
+    fn text(cid: &str, t: &str) -> ClientMsg {
+        ClientMsg::SendText {
+            client_msg_id: cid.to_string(),
+            text: t.to_string(),
+        }
+    }
+
+    fn next_msg(rx: &mut mpsc::UnboundedReceiver<ServerMsg>) -> ServerMsg {
+        rx.try_recv().expect("expected a message")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn text_gets_increasing_ids() {
+        let (mut st, mut host_rx) = state();
+        let (member, mut member_rx) = st.insert_test_member("Ana");
+        for i in 0..3 {
+            st.on_member_msg(member, text(&format!("c{i}"), "hi"), &mut Vec::new());
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        // Host sees the welcome first.
+        assert!(matches!(next_msg(&mut host_rx), ServerMsg::Welcome { .. }));
+        for i in 0..3 {
+            match next_msg(&mut member_rx) {
+                ServerMsg::Message { msg } => {
+                    assert_eq!(msg.id, i + 1);
+                    assert_eq!(msg.from, member);
+                    assert_eq!(msg.client_msg_id.as_deref(), Some(format!("c{i}").as_str()));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_capped() {
+        let (mut st, _host_rx) = state();
+        let (member, _member_rx) = st.insert_test_member("Ana");
+        for i in 0..HISTORY_LEN + 10 {
+            st.on_member_msg(member, text(&format!("c{i}"), "x"), &mut Vec::new());
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        assert_eq!(st.history.len(), HISTORY_LEN);
+        assert_eq!(st.history.front().map(|m| m.id), Some(11));
+        assert_eq!(st.history.back().map(|m| m.id), Some(510));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_after_burst() {
+        let (mut st, _host_rx) = state();
+        let (member, mut member_rx) = st.insert_test_member("Ana");
+        let mut limited = 0;
+        for i in 0..40 {
+            st.on_member_msg(member, text(&format!("c{i}"), "spam"), &mut Vec::new());
+        }
+        while let Ok(msg) = member_rx.try_recv() {
+            if matches!(
+                msg,
+                ServerMsg::Error {
+                    code: ErrorCode::RateLimited,
+                    ..
+                }
+            ) {
+                limited += 1;
+            }
+        }
+        assert!(limited >= 1, "expected some RateLimited errors");
+        assert_eq!(st.history.len(), 20, "only the burst is accepted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nickname_change_broadcasts_old_name() {
+        let (mut st, mut host_rx) = state();
+        let (member, mut member_rx) = st.insert_test_member("Ana");
+        st.on_member_msg(
+            member,
+            ClientMsg::SetNickname {
+                nickname: "Bea".to_string(),
+            },
+            &mut Vec::new(),
+        );
+        let _ = next_msg(&mut host_rx); // welcome
+        match next_msg(&mut member_rx) {
+            ServerMsg::MemberUpdated {
+                member: m,
+                old_nickname,
+            } => {
+                assert_eq!(m.nickname, "Bea");
+                assert_eq!(old_nickname, "Ana");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            st.members.get(&member).map(|s| s.info.nickname.as_str()),
+            Some("Bea")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leave_broadcasts_member_left() {
+        let (mut st, mut host_rx) = state();
+        let (member, _member_rx) = st.insert_test_member("Ana");
+        st.on_member_msg(member, ClientMsg::Leave, &mut Vec::new());
+        let _ = next_msg(&mut host_rx); // welcome
+        match next_msg(&mut host_rx) {
+            ServerMsg::MemberLeft { member_id } => assert_eq!(member_id, member),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!st.members.contains_key(&member));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bad_text_is_rejected() {
+        let (mut st, _host_rx) = state();
+        let (member, mut member_rx) = st.insert_test_member("Ana");
+        st.on_member_msg(
+            member,
+            text("c1", &"x".repeat(crate::limits::MAX_TEXT_CHARS + 1)),
+            &mut Vec::new(),
+        );
+        match next_msg(&mut member_rx) {
+            ServerMsg::Error { code, .. } => assert_eq!(code, ErrorCode::TextTooLong),
+            other => panic!("unexpected {other:?}"),
+        }
+        st.on_member_msg(member, text("c2", "   "), &mut Vec::new());
+        assert!(st.history.is_empty(), "empty text is ignored");
+    }
+}
