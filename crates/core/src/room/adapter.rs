@@ -95,10 +95,11 @@ pub(crate) fn handle(ctx: &LocalCtx, msg: ServerMsg) {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            for (id, (fid, token)) in downloads.iter() {
+            for (id, (fid, _token)) in downloads.iter() {
                 if *fid == file_id {
+                    // Fail the in-flight requests, not the download token: the
+                    // download must end as `DownloadFailed{FileGone}`.
                     ctx.registry.fail_download(*id, ErrorCode::FileGone);
-                    token.cancel();
                 }
             }
             drop(downloads);

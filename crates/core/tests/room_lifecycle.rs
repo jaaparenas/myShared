@@ -105,3 +105,39 @@ async fn host_crash_detected() {
     }
     g1.leave().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cache_dir_cleaned_on_close() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host_room, mut host_rx) = host(dir.path(), "Host").await;
+    expect(&mut host_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let src = dir.path().join("x.bin");
+    std::fs::write(&src, b"hello cache").expect("write");
+    host_room
+        .share_file("cid-cache".to_string(), src)
+        .await
+        .expect("share");
+    expect(&mut host_rx, "file message", |e| {
+        matches!(e, RoomEvent::Message(_))
+    })
+    .await;
+
+    let cache_base = dir.path().join("Host").join("cache").join("myshared");
+    let before: Vec<_> = std::fs::read_dir(&cache_base)
+        .expect("cache dir")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(!before.is_empty(), "the room cache dir should exist");
+
+    host_room.leave().await;
+
+    let after: Vec<_> = std::fs::read_dir(&cache_base)
+        .map(|entries| entries.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(after.is_empty(), "room cache dirs left: {after:?}");
+}

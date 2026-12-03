@@ -380,6 +380,25 @@ impl Room {
     /// Host: closes the room for everyone. Guest: leaves. Idempotent.
     pub async fn leave(&self) {
         let already_closed = self.inner.closed.swap(true, Ordering::SeqCst);
+
+        // 1. Active downloads delete their `.part` files when cancelled.
+        let tokens: Vec<CancellationToken> = {
+            let downloads = match self.inner.downloads.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            downloads.values().map(|(_, t)| t.clone()).collect()
+        };
+        for token in &tokens {
+            token.cancel();
+        }
+        if !tokens.is_empty() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        // 2. Drop shares (Index mmaps and source handles) before deleting the
+        //    cache dir: on Windows an open mmap blocks deletion.
+        self.inner.shared.clear();
+
         match &self.inner.link {
             Link::Host(tx) => {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
