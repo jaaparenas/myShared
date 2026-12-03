@@ -30,3 +30,48 @@ async fn host_gets_welcome_first() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_joins_and_both_see_members() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, mut host_rx) = host(dir.path(), "Ana").await;
+    expect(&mut host_rx, "host Welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let (guest, mut guest_rx) = common::guest(dir.path(), "Bea", &host.ticket()).await;
+    match expect(&mut guest_rx, "guest Welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await
+    {
+        RoomEvent::Welcome { you, members, .. } => {
+            assert_eq!(you, 2);
+            assert_eq!(members.len(), 2);
+            assert!(members
+                .iter()
+                .any(|m| m.nickname == "Ana" && m.is_host && m.id == 1));
+            assert!(members
+                .iter()
+                .any(|m| m.nickname == "Bea" && !m.is_host && m.id == 2));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    match expect(&mut host_rx, "MemberJoined", |e| {
+        matches!(e, RoomEvent::MemberJoined(_))
+    })
+    .await
+    {
+        RoomEvent::MemberJoined(member) => {
+            assert_eq!(member.id, 2);
+            assert_eq!(member.nickname, "Bea");
+            assert!(!member.is_host);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    guest.leave().await;
+    host.leave().await;
+}

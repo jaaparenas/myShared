@@ -4,6 +4,7 @@
 pub(crate) mod adapter;
 #[allow(dead_code)] // used by the hub
 pub(crate) mod bucket;
+pub(crate) mod guest;
 pub(crate) mod host;
 pub(crate) mod hub;
 
@@ -145,6 +146,9 @@ pub(crate) struct RoomInner {
     pub cfg: RoomConfig,
     pub room_cache: PathBuf,
     pub endpoint: iroh::endpoint::Endpoint,
+    /// Guest only: the control connection, used by `leave()`.
+    #[allow(dead_code)]
+    pub conn: Option<iroh::endpoint::Connection>,
     pub closed: AtomicBool,
 }
 
@@ -207,7 +211,22 @@ impl Room {
                 .map_err(|_| CoreError::Code(ErrorCode::NotInRoom))?;
                 Ok(())
             }
-            Link::Guest(_) => Err(CoreError::Code(Code::Internal)),
+            Link::Guest(tx) => match tx.try_send(ClientMsg::SendText {
+                client_msg_id,
+                text,
+            }) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let _ = self.inner.events.send(RoomEvent::ActionFailed {
+                        code: ErrorCode::RateLimited,
+                        client_msg_id: None,
+                    });
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(CoreError::Code(ErrorCode::NotInRoom))
+                }
+            },
         }
     }
 
@@ -236,7 +255,19 @@ impl Room {
                 .map_err(|_| CoreError::Code(ErrorCode::NotInRoom))?;
                 Ok(())
             }
-            Link::Guest(_) => Err(CoreError::Code(Code::Internal)),
+            Link::Guest(tx) => match tx.try_send(ClientMsg::SetNickname { nickname }) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let _ = self.inner.events.send(RoomEvent::ActionFailed {
+                        code: ErrorCode::RateLimited,
+                        client_msg_id: None,
+                    });
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(CoreError::Code(ErrorCode::NotInRoom))
+                }
+            },
         }
     }
 
@@ -334,6 +365,7 @@ pub async fn create_room(
         cfg,
         room_cache,
         endpoint,
+        conn: None,
         closed: AtomicBool::new(false),
     };
     tracing::info!(target: "myshared::hub", "room created");
@@ -341,8 +373,8 @@ pub async fn create_room(
 }
 
 pub async fn join_room(
-    _ticket: &str,
-    _cfg: RoomConfig,
+    ticket: &str,
+    cfg: RoomConfig,
 ) -> Result<(Room, UnboundedReceiver<RoomEvent>), CoreError> {
-    Err(CoreError::Code(Code::Internal))
+    guest::join(ticket, cfg).await
 }
