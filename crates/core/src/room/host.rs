@@ -9,6 +9,7 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ErrorCode;
+use crate::files::download::DownloadRegistry;
 use crate::limits::{HANDSHAKE_TIMEOUT, OUTBOUND_QUEUE, PEER_TIMEOUT, PING_INTERVAL};
 use crate::proto::chunk_stream::{encode_header, read_header};
 use crate::proto::frame::{read_frame, write_frame};
@@ -22,15 +23,20 @@ const MAX_PENDING_HANDSHAKES: usize = 64;
 #[derive(Clone)]
 pub(crate) struct HostCtx {
     pub secret: [u8; 32],
+    pub host_downloads: std::sync::Arc<DownloadRegistry>,
 }
 
 pub(crate) async fn accept_loop(
     endpoint: Endpoint,
     secret: [u8; 32],
     hub_tx: mpsc::Sender<HubCmd>,
+    host_downloads: std::sync::Arc<DownloadRegistry>,
     cancel: CancellationToken,
 ) {
-    let ctx = HostCtx { secret };
+    let ctx = HostCtx {
+        secret,
+        host_downloads,
+    };
     let handshakes = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
     loop {
         let incoming = tokio::select! {
@@ -169,10 +175,12 @@ async fn run_guest_conn(conn: Connection, ctx: HostCtx, hub_tx: mpsc::Sender<Hub
     // 5. Uni acceptor: chunk streams the owner opens for relayed requests.
     let uni_conn = conn.clone();
     let uni_hub = hub_tx.clone();
+    let downloads = ctx.host_downloads.clone();
     let uni_acceptor = tokio::spawn(async move {
         while let Ok(stream) = uni_conn.accept_uni().await {
             let hub = uni_hub.clone();
-            tokio::spawn(async move { relay_stream(stream, member, hub).await });
+            let downloads = downloads.clone();
+            tokio::spawn(async move { relay_stream(stream, member, hub, downloads).await });
         }
     });
 
@@ -223,7 +231,12 @@ async fn run_guest_conn(conn: Connection, ctx: HostCtx, hub_tx: mpsc::Sender<Hub
 }
 
 /// Copies one relayed chunk stream to the requester (`docs/PROTOCOL.md` §4.5).
-async fn relay_stream(mut stream: RecvStream, owner: u32, hub_tx: mpsc::Sender<HubCmd>) {
+async fn relay_stream(
+    mut stream: RecvStream,
+    owner: u32,
+    hub_tx: mpsc::Sender<HubCmd>,
+    host_downloads: std::sync::Arc<DownloadRegistry>,
+) {
     const COPY_BUF: usize = 64 * 1024;
     let header = match read_header(&mut stream).await {
         Ok(h) => h,
@@ -292,9 +305,24 @@ async fn relay_stream(mut stream: RecvStream, owner: u32, hub_tx: mpsc::Sender<H
             }
             let _ = send.finish();
         }
-        // The host downloading a guest file arrives in T34.
-        RelayTarget::Local { .. } => {
-            let _ = stream.stop(0u32.into());
+        RelayTarget::Local {
+            req_id,
+            index,
+            chunk_len,
+        } => {
+            if header.index != index {
+                let _ = stream.stop(0u32.into());
+                return;
+            }
+            let mut data = vec![0u8; chunk_len];
+            if tokio::io::AsyncReadExt::read_exact(&mut stream, &mut data)
+                .await
+                .is_err()
+            {
+                host_downloads.fail(req_id, ErrorCode::Timeout);
+                return;
+            }
+            host_downloads.deliver(req_id, index, header.proof, data);
         }
     }
 }

@@ -8,6 +8,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::error::ErrorCode;
+use crate::files::download::DownloadRegistry;
 use crate::files::naming::sanitize_file_name;
 use crate::files::shared::SharedFiles;
 use crate::limits::{
@@ -109,6 +110,8 @@ pub(crate) struct HubState {
     pub direct_inflight: HashMap<MemberId, usize>,
     /// Files the host itself shares.
     pub shared: std::sync::Arc<SharedFiles>,
+    /// In-flight chunk requests of the host itself.
+    pub host_downloads: std::sync::Arc<DownloadRegistry>,
     /// Sender to our own command channel (used by spawned serve tasks).
     pub hub_tx: mpsc::Sender<HubCmd>,
     pub closed: bool,
@@ -120,6 +123,7 @@ impl HubState {
         host_nickname: String,
         host_outbound: UnboundedSender<ServerMsg>,
         shared: std::sync::Arc<SharedFiles>,
+        host_downloads: std::sync::Arc<DownloadRegistry>,
         hub_tx: mpsc::Sender<HubCmd>,
     ) -> Self {
         let host = MemberInfo {
@@ -157,6 +161,7 @@ impl HubState {
             next_relay_id: 1,
             direct_inflight: HashMap::new(),
             shared,
+            host_downloads,
             hub_tx,
             closed: false,
         }
@@ -714,6 +719,13 @@ impl HubState {
         let entry = self.relays.remove(&relay_id)?;
         let meta = self.files.get(&entry.file_id)?.meta.clone();
         let chunk_len = merkle::chunk_len(meta.size, u64::from(CHUNK_SIZE), entry.index);
+        if entry.requester == HOST_MEMBER_ID {
+            return Some(RelayTarget::Local {
+                req_id: entry.req_id,
+                index: entry.index,
+                chunk_len,
+            });
+        }
         let conn = self.members.get(&entry.requester)?.conn.clone()?;
         Some(RelayTarget::Remote {
             conn,
@@ -792,9 +804,17 @@ pub(crate) fn spawn_hub(
     host_nickname: String,
     host_outbound: UnboundedSender<ServerMsg>,
     shared: std::sync::Arc<SharedFiles>,
+    host_downloads: std::sync::Arc<DownloadRegistry>,
 ) -> (mpsc::Sender<HubCmd>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(4096);
-    let state = HubState::new(secret, host_nickname, host_outbound, shared, tx.clone());
+    let state = HubState::new(
+        secret,
+        host_nickname,
+        host_outbound,
+        shared,
+        host_downloads,
+        tx.clone(),
+    );
 
     let tick_tx = tx.clone();
     tokio::spawn(async move {
@@ -844,8 +864,9 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = std::sync::Arc::new(SharedFiles::new());
         let (hub_tx, _hub_rx) = mpsc::channel(16);
+        let downloads = std::sync::Arc::new(DownloadRegistry::new());
         (
-            HubState::new([0u8; 32], "Host".to_string(), tx, shared, hub_tx),
+            HubState::new([0u8; 32], "Host".to_string(), tx, shared, downloads, hub_tx),
             rx,
         )
     }

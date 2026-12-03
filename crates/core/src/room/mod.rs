@@ -445,7 +445,13 @@ pub async fn create_room(
     let registry = Arc::new(DownloadRegistry::new());
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (host_out_tx, mut host_out_rx) = mpsc::unbounded_channel();
-    let (hub_tx, hub_task) = hub::spawn_hub(secret, nickname, host_out_tx, shared.clone());
+    let (hub_tx, hub_task) = hub::spawn_hub(
+        secret,
+        nickname,
+        host_out_tx,
+        shared.clone(),
+        registry.clone(),
+    );
 
     let ctx = adapter::LocalCtx {
         me: HOST_MEMBER_ID,
@@ -466,6 +472,7 @@ pub async fn create_room(
         endpoint.clone(),
         secret,
         hub_tx.clone(),
+        registry.clone(),
         cancel.clone(),
     ));
 
