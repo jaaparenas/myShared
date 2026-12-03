@@ -639,7 +639,7 @@
   left: var(--s4);
   bottom: 64px;
   width: 352px;
-  height: 380px;
+  height: auto;
   display: flex;
   flex-direction: column;
   gap: var(--s2);
@@ -702,9 +702,13 @@
 }
 
 .emoji-picker__grid {
-  flex: 1 1 auto;
+  /* Fixed height with a whole number of rows (7 * 38 + 6 * 2 = 278), so the
+     panel never changes height between categories and no row is cut in half. */
+  flex: 0 0 auto;
+  height: 278px;
   display: grid;
   grid-template-columns: repeat(8, minmax(0, 1fr));
+  grid-auto-rows: 38px;
   gap: 2px;
   align-content: start;
   overflow-y: auto;
