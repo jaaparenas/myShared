@@ -1,6 +1,7 @@
 //! myShared core: rooms, chat and file transfer over iroh/QUIC.
 
 pub mod error;
+pub mod files;
 pub mod fsio;
 pub mod index;
 pub mod limits;
