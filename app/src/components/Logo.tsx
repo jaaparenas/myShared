@@ -7,7 +7,7 @@ export function Logo({ size = 56 }: { size?: number }) {
       height={size}
       viewBox="0 0 64 64"
       role="img"
-      aria-label="myshared"
+      aria-label="myShared"
       className="logo"
     >
       <defs>

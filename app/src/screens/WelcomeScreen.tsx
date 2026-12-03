@@ -59,7 +59,7 @@ export function WelcomeScreen({
         <div className="brand">
           <Logo size={56} />
           <div>
-            <h1 className="brand__name">myshared</h1>
+            <h1 className="brand__name">myShared</h1>
             <p className="brand__tagline">{t("app.tagline")}</p>
             <p className="brand__tagline brand__tagline--muted">{t("app.tagline2")}</p>
           </div>

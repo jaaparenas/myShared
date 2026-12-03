@@ -81,7 +81,7 @@ export const es: Record<string, string> = {
   "ended.back": "Volver al inicio",
 
   "error.badTicket": "Ese código de invitación no es válido. Comprueba que lo copiaste entero.",
-  "error.version": "Esa sala usa otra versión de myshared.",
+  "error.version": "Esa sala usa otra versión de myShared.",
   "error.connect":
     "No se pudo contactar con el anfitrión. Puede que haya cerrado la sala o esté sin conexión.",
   "error.badSecret": "El código de invitación no es válido para esta sala.",

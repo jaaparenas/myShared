@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "myshared",
+        "title": "myShared",
         "width": 1100,
         "height": 760,
         "minWidth": 380,

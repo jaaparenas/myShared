@@ -81,7 +81,7 @@ export const en: Record<string, string> = {
   "ended.back": "Back to start",
 
   "error.badTicket": "That invite code is not valid. Check that you copied all of it.",
-  "error.version": "That room uses a different version of myshared.",
+  "error.version": "That room uses a different version of myShared.",
   "error.connect":
     "Could not reach the host. They may have closed the room or be offline.",
   "error.badSecret": "The invite code is not valid for this room.",
