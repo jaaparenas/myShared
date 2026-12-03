@@ -59,9 +59,14 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
-    if let Err(err) = run().await {
-        eprintln!("error: {err:#}");
-        std::process::exit(1);
+    // Exit explicitly: a blocking stdin read may still be pending, and the
+    // runtime would wait for it during shutdown.
+    match run().await {
+        Ok(()) => std::process::exit(0),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -146,6 +151,7 @@ async fn run() -> Result<()> {
                 }
                 None => break,
             },
+            _ = tokio::signal::ctrl_c() => break,
         }
     }
     room.leave().await;
@@ -269,12 +275,11 @@ impl Repl {
                 myshared_core::MessageBody::File { file_id, meta } => {
                     self.files.insert(*file_id, meta.name.clone());
                     println!(
-                        "[{}] {} shared file #{file_id} \"{}\" ({}, {} chunk(s))",
+                        "[{}] {} shared file #{file_id} \"{}\" ({})",
                         hhmm(msg.ts),
                         msg.from_nickname,
                         meta.name,
-                        human_size(meta.size),
-                        meta.total_chunks
+                        human_size(meta.size)
                     );
                     if meta.chunk_size != CHUNK_SIZE {
                         println!("* warning: unsupported chunk size");

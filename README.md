@@ -19,11 +19,6 @@
 
 </div>
 
-> [!NOTE]
-> 🚧 **v2 under construction / v2 en construcción.** The app described here is
-> being built following [`docs/TASKS.md`](docs/TASKS.md). Progress:
-> [`docs/PROGRESS.md`](docs/PROGRESS.md).
-
 ---
 
 ## 🇬🇧 English
