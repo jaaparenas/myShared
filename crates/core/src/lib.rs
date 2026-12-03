@@ -1,7 +1,12 @@
 //! myShared core: rooms, chat and file transfer over iroh/QUIC.
 
+pub mod error;
 pub mod fsio;
 pub mod index;
+pub mod limits;
 pub mod merkle;
 #[allow(dead_code)] // used again from T12 on
 pub(crate) mod serdebytes;
+pub mod util;
+
+pub use error::{CoreError, ErrorCode, ProtoError};
