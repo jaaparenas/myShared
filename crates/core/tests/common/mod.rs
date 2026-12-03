@@ -77,5 +77,7 @@ pub fn sha(path: &Path) -> [u8; 32] {
 
 /// BLAKE3 of the file contents, or `None` if it cannot be read.
 pub fn sha_opt(path: &Path) -> Option<[u8; 32]> {
-    std::fs::read(path).ok().map(|d| *blake3::hash(&d).as_bytes())
+    std::fs::read(path)
+        .ok()
+        .map(|d| *blake3::hash(&d).as_bytes())
 }
