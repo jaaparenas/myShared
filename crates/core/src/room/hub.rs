@@ -418,8 +418,32 @@ impl HubState {
         }
 
         if owner != HOST_MEMBER_ID {
-            // Guest-owned files are relayed from T33 on.
-            self.chunk_error(member, req_id, ErrorCode::Internal, deferred);
+            // Guest-owned file: allocate a relay and ask the owner to serve it.
+            if !self.members.contains_key(&owner) {
+                self.chunk_error(member, req_id, ErrorCode::FileGone, deferred);
+                return;
+            }
+            let relay_id = self.next_relay_id;
+            self.next_relay_id += 1;
+            self.relays.insert(
+                relay_id,
+                RelayEntry {
+                    requester: member,
+                    req_id,
+                    owner,
+                    file_id,
+                    index,
+                    created: tokio::time::Instant::now(),
+                },
+            );
+            let msg = ServerMsg::ServeChunk {
+                relay_id,
+                file_id,
+                index,
+            };
+            if let Some(dead) = self.send_to(owner, msg) {
+                deferred.push(dead);
+            }
             return;
         }
 
@@ -687,9 +711,16 @@ impl HubState {
         if entry.owner != owner {
             return None;
         }
-        // The relay target is built in T33.
-        self.relays.remove(&relay_id);
-        None
+        let entry = self.relays.remove(&relay_id)?;
+        let meta = self.files.get(&entry.file_id)?.meta.clone();
+        let chunk_len = merkle::chunk_len(meta.size, u64::from(CHUNK_SIZE), entry.index);
+        let conn = self.members.get(&entry.requester)?.conn.clone()?;
+        Some(RelayTarget::Remote {
+            conn,
+            req_id: entry.req_id,
+            index: entry.index,
+            chunk_len,
+        })
     }
 
     fn tick(&mut self, deferred: &mut Vec<MemberId>) {

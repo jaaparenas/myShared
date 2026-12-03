@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
+
 use std::collections::HashMap;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -130,6 +131,7 @@ pub(crate) async fn join(
         weak.clone(),
         ctx.clone(),
         client_tx,
+        conn.clone(),
         cancel.clone(),
     ));
     let uni = tokio::spawn(uni_acceptor(conn, registry, cancel));
@@ -204,6 +206,7 @@ async fn reader_task(
     weak: Weak<RoomInner>,
     ctx: LocalCtx,
     client_tx: mpsc::Sender<ClientMsg>,
+    conn: Connection,
     cancel: CancellationToken,
 ) {
     loop {
@@ -220,8 +223,33 @@ async fn reader_task(
                 let _ = client_tx.try_send(ClientMsg::Pong { nonce });
             }
             Ok(Ok(Some(ServerMsg::Pong { .. }))) => {}
-            // Chunk relay streams are handled from T33 on.
-            Ok(Ok(Some(ServerMsg::ServeChunk { .. }))) => {}
+            Ok(Ok(Some(ServerMsg::ServeChunk {
+                relay_id,
+                file_id,
+                index,
+            }))) => {
+                // Another guest wants a chunk of one of our files: serve it to
+                // the host, which copies it to the requester.
+                let shared = ctx.shared.clone();
+                let conn = conn.clone();
+                let tx = client_tx.clone();
+                tokio::spawn(async move {
+                    let Some(file) = shared.get(file_id) else {
+                        let _ = tx
+                            .send(ClientMsg::ServeError {
+                                relay_id,
+                                code: crate::error::ErrorCode::FileGone,
+                            })
+                            .await;
+                        return;
+                    };
+                    if let Err(code) =
+                        crate::files::shared::serve_chunk(&conn, relay_id, file, index).await
+                    {
+                        let _ = tx.send(ClientMsg::ServeError { relay_id, code }).await;
+                    }
+                });
+            }
             Ok(Ok(Some(ServerMsg::CancelServe { .. }))) => {}
             Ok(Ok(Some(msg))) => adapter::handle(&ctx, msg),
             Ok(Ok(None)) => {

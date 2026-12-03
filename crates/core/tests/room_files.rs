@@ -275,3 +275,52 @@ async fn cancel_download_removes_part() {
 
     host_room.leave().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn guest_file_to_guest_via_relay() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host_room, mut host_rx) = host(dir.path(), "Host").await;
+    let (owner, mut owner_rx) = guest(dir.path(), "Owner", &host_room.ticket()).await;
+    let (downloader, mut downloader_rx) = guest(dir.path(), "Luis", &host_room.ticket()).await;
+    expect(&mut host_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+    expect(&mut owner_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+    expect(&mut downloader_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let src = write_random_file(dir.path(), "relay.bin", 3 * 1024 * 1024 + 7);
+    owner
+        .share_file("cid-relay".to_string(), src.clone())
+        .await
+        .expect("share");
+    let (file_id, meta) = wait_file(&mut downloader_rx, "relay.bin").await;
+    assert_eq!(meta.total_chunks, 4);
+
+    downloader.download(file_id).await.expect("download");
+    let ev = expect(&mut downloader_rx, "download done", |e| {
+        matches!(
+            e,
+            RoomEvent::DownloadFinished { .. }
+                | RoomEvent::DownloadFailed { .. }
+                | RoomEvent::DownloadCancelled { .. }
+        )
+    })
+    .await;
+    match ev {
+        RoomEvent::DownloadFinished { path, .. } => {
+            assert_eq!(common::sha(&path), common::sha(&src));
+        }
+        other => panic!("relayed download failed: {other:?}"),
+    }
+
+    downloader.leave().await;
+    owner.leave().await;
+    host_room.leave().await;
+}

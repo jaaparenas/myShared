@@ -4,15 +4,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, Endpoint, SendStream};
+use iroh::endpoint::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ErrorCode;
 use crate::limits::{HANDSHAKE_TIMEOUT, OUTBOUND_QUEUE, PEER_TIMEOUT, PING_INTERVAL};
+use crate::proto::chunk_stream::{encode_header, read_header};
 use crate::proto::frame::{read_frame, write_frame};
 use crate::proto::messages::{ClientMsg, ServerMsg};
-use crate::room::hub::HubCmd;
+use crate::room::hub::{HubCmd, RelayTarget};
 use crate::util::ct_eq;
 
 /// Pending handshakes allowed at the same time.
@@ -165,7 +166,15 @@ async fn run_guest_conn(conn: Connection, ctx: HostCtx, hub_tx: mpsc::Sender<Hub
         }
     });
 
-    // 5. Uni acceptor (`// T33`): chunk relay streams are handled from T33 on.
+    // 5. Uni acceptor: chunk streams the owner opens for relayed requests.
+    let uni_conn = conn.clone();
+    let uni_hub = hub_tx.clone();
+    let uni_acceptor = tokio::spawn(async move {
+        while let Ok(stream) = uni_conn.accept_uni().await {
+            let hub = uni_hub.clone();
+            tokio::spawn(async move { relay_stream(stream, member, hub).await });
+        }
+    });
 
     // 6. Reader loop.
     let mut timed_out = false;
@@ -205,6 +214,7 @@ async fn run_guest_conn(conn: Connection, ctx: HostCtx, hub_tx: mpsc::Sender<Hub
     // 7. Cleanup.
     let _ = hub_tx.send(HubCmd::MemberGone { member }).await;
     writer.abort();
+    uni_acceptor.abort();
     if timed_out {
         conn.close(4u32.into(), b"timeout");
     } else {
@@ -212,7 +222,83 @@ async fn run_guest_conn(conn: Connection, ctx: HostCtx, hub_tx: mpsc::Sender<Hub
     }
 }
 
-/// Deletes stale room cache dirs (older than 24 h) and creates a new one.
+/// Copies one relayed chunk stream to the requester (`docs/PROTOCOL.md` §4.5).
+async fn relay_stream(mut stream: RecvStream, owner: u32, hub_tx: mpsc::Sender<HubCmd>) {
+    const COPY_BUF: usize = 64 * 1024;
+    let header = match read_header(&mut stream).await {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = stream.stop(0u32.into());
+            return;
+        }
+    };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let cmd = HubCmd::TakeRelay {
+        relay_id: header.id,
+        owner,
+        reply: reply_tx,
+    };
+    if hub_tx.send(cmd).await.is_err() {
+        let _ = stream.stop(0u32.into());
+        return;
+    }
+    let target: Option<RelayTarget> = reply_rx.await.unwrap_or_default();
+    let Some(target) = target else {
+        let _ = stream.stop(0u32.into());
+        return;
+    };
+    match target {
+        RelayTarget::Remote {
+            conn,
+            req_id,
+            index,
+            chunk_len,
+        } => {
+            if header.index != index {
+                let _ = stream.stop(0u32.into());
+                return;
+            }
+            let mut send = match conn.open_uni().await {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = stream.stop(0u32.into());
+                    return;
+                }
+            };
+            if send
+                .write_all(&encode_header(req_id, index, &header.proof))
+                .await
+                .is_err()
+            {
+                let _ = stream.stop(0u32.into());
+                return;
+            }
+            let mut buf = vec![0u8; COPY_BUF];
+            let mut remaining = chunk_len;
+            while remaining > 0 {
+                let want = remaining.min(COPY_BUF);
+                if tokio::io::AsyncReadExt::read_exact(&mut stream, &mut buf[..want])
+                    .await
+                    .is_err()
+                {
+                    let _ = send.finish();
+                    return;
+                }
+                if send.write_all(&buf[..want]).await.is_err() {
+                    let _ = stream.stop(0u32.into());
+                    return;
+                }
+                remaining -= want;
+            }
+            let _ = send.finish();
+        }
+        // The host downloading a guest file arrives in T34.
+        RelayTarget::Local { .. } => {
+            let _ = stream.stop(0u32.into());
+        }
+    }
+}
+
 pub(crate) fn prepare_room_cache(
     cfg: &crate::room::RoomConfig,
 ) -> std::io::Result<std::path::PathBuf> {
