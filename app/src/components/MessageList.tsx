@@ -57,6 +57,9 @@ export function MessageList({
     );
   }, [members]);
 
+  const scrollBehavior = (): ScrollBehavior =>
+    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+
   const onScroll = () => {
     const el = listRef.current;
     if (!el) return;
@@ -70,7 +73,7 @@ export function MessageList({
     const lastRow = rows[rows.length - 1];
     const ownLast = lastRow?.kind === "pending";
     if (atBottom.current || ownLast) {
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      el.scrollTo({ top: el.scrollHeight, behavior: scrollBehavior() });
       setNewCount(0);
     } else {
       setNewCount((n) => n + 1);
@@ -82,7 +85,7 @@ export function MessageList({
   const scrollToBottom = () => {
     const el = listRef.current;
     if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    el.scrollTo({ top: el.scrollHeight, behavior: scrollBehavior() });
     atBottom.current = true;
     setNewCount(0);
   };
@@ -138,6 +141,10 @@ export function MessageList({
             />
           );
         })}
+      </div>
+
+      <div className="visually-hidden" aria-live="polite">
+        {newCount > 0 ? t("chat.newMessages", { n: newCount }) : ""}
       </div>
 
       {newCount > 0 ? (

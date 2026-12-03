@@ -94,6 +94,7 @@ export function EmojiPicker({ lang, onPick, onClose }: Props) {
             className={`emoji-picker__tab ${tab === "recent" ? "is-active" : ""}`}
             onClick={() => setTab("recent")}
             title={t("emoji.recent")}
+            aria-label={t("emoji.recent")}
           >
             🕘
           </button>
@@ -121,7 +122,8 @@ export function EmojiPicker({ lang, onPick, onClose }: Props) {
             type="button"
             role="option"
             aria-selected={false}
-            aria-label={entry.k[0]}
+            aria-label={entry.e}
+            title={entry.k.slice(0, 3).join(", ")}
             className="emoji-picker__cell"
             onClick={(e) => pick(entry.e, e.shiftKey)}
           >
