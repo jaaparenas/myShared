@@ -8,9 +8,11 @@ import { useStore } from "../store/StoreContext";
 import type { PendingItem } from "../store/reducer";
 import type { Member } from "../types";
 import { Avatar } from "../components/Avatar";
+import { Composer } from "../components/Composer";
+import { useSendText } from "../store/StoreContext";
 
 export function ChatScreen() {
-  const { state } = useStore();
+  const { state, dispatch } = useStore();
   const t = useT();
   const [membersOpen, setMembersOpen] = useState(true);
 
@@ -23,9 +25,11 @@ export function ChatScreen() {
   const me = state.welcome?.you ?? state.roomInfo?.me ?? 0;
   const lang = document.documentElement.lang || "en";
 
+  const sendText = useSendText();
   const onRetry = (item: PendingItem) => {
-    // Retry is wired to the composer in T62; here we simply drop the failed item.
-    void item;
+    if (item.kind !== "text") return;
+    dispatch({ type: "removePending", clientMsgId: item.clientMsgId });
+    void sendText(item.text);
   };
 
   return (
@@ -73,8 +77,10 @@ export function ChatScreen() {
         ) : null}
       </div>
 
-      {/* Composer arrives in T62. */}
-      <div className="composer-placeholder" aria-hidden="true" />
+      <Composer
+        lang={lang === "es" ? "es" : "en"}
+        onAttach={() => undefined}
+      />
     </div>
   );
 }
