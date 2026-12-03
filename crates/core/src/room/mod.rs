@@ -490,6 +490,16 @@ async fn indexing_task(
         total_chunks: merkle::n_chunks(size, chunk_size_u64),
         root,
     };
+    let handle = match std::fs::File::open(&path) {
+        Ok(h) => Arc::new(h),
+        Err(_) => {
+            let _ = inner.events.send(RoomEvent::ShareFailed {
+                client_msg_id,
+                code: ErrorCode::FileGone,
+            });
+            return;
+        }
+    };
     let file = Arc::new(SharedFile {
         path,
         size,
@@ -497,6 +507,8 @@ async fn indexing_task(
         index,
         index_path,
         meta: meta.clone(),
+        handle,
+        permits: inner.shared.permits(),
     });
     inner.shared.add_pending(client_msg_id.clone(), file);
 

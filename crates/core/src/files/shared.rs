@@ -1,15 +1,19 @@
 //! Files this member shares (`docs/ARCHITECTURE.md` §3.7).
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::error::{CoreError, ErrorCode};
+use crate::error::ErrorCode;
+use crate::fsio;
 use crate::index::Index;
-use crate::limits::MAX_INFLIGHT_PER_OWNER;
+use crate::limits::{CHUNK_SIZE, MAX_INFLIGHT_PER_OWNER};
+use crate::merkle;
+use crate::proto::chunk_stream::encode_header;
 use crate::proto::messages::{FileId, FileMeta};
 
 pub struct SharedFile {
@@ -19,6 +23,10 @@ pub struct SharedFile {
     pub index: Index,
     pub index_path: PathBuf,
     pub meta: FileMeta,
+    /// One open handle per shared file (positional reads, no reopening).
+    pub handle: Arc<File>,
+    /// Shared by all files of one owner (`MAX_INFLIGHT_PER_OWNER`).
+    pub permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for SharedFile {
@@ -84,15 +92,63 @@ impl SharedFiles {
         lock(&self.bound).clear();
     }
 
-    /// Limits concurrent chunk serves (`MAX_INFLIGHT_PER_OWNER`).
-    #[allow(dead_code)] // used from T31 on
-    pub async fn acquire_serve_permit(&self) -> Result<OwnedSemaphorePermit, CoreError> {
-        self.serve_permits
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| CoreError::Code(ErrorCode::Internal))
+    /// The per-owner serve semaphore, stored in every `SharedFile`.
+    pub fn permits(&self) -> Arc<Semaphore> {
+        self.serve_permits.clone()
     }
+}
+
+/// Reads chunk `index`, checks the file is unchanged, then writes
+/// header + proof + data on a new unidirectional stream.
+pub async fn serve_chunk(
+    conn: &iroh::endpoint::Connection,
+    stream_id: u64,
+    file: Arc<SharedFile>,
+    index: u64,
+) -> Result<(), ErrorCode> {
+    let meta = std::fs::metadata(&file.path).map_err(|_| ErrorCode::FileGone)?;
+    if meta.len() != file.size {
+        return Err(ErrorCode::FileChanged);
+    }
+    if let (Some(recorded), Ok(current)) = (file.mtime, meta.modified()) {
+        if current != recorded {
+            return Err(ErrorCode::FileChanged);
+        }
+    }
+    let chunk_size = u64::from(CHUNK_SIZE);
+    let len = merkle::chunk_len(file.size, chunk_size, index);
+    if len == 0 || index >= file.index.n_chunks() {
+        return Err(ErrorCode::Internal);
+    }
+    let proof = file.index.proof(index);
+    let offset = index.saturating_mul(chunk_size);
+
+    let _permit: OwnedSemaphorePermit = file
+        .permits
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ErrorCode::Internal)?;
+
+    let handle = file.handle.clone();
+    let data = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; len];
+        fsio::pread_exact(&handle, &mut buf, offset)?;
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    })
+    .await
+    .map_err(|_| ErrorCode::Disk)?
+    .map_err(|_| ErrorCode::Disk)?;
+
+    let mut send = conn.open_uni().await.map_err(|_| ErrorCode::FileGone)?;
+    send.write_all(&encode_header(stream_id, index, &proof))
+        .await
+        .map_err(|_| ErrorCode::FileGone)?;
+    send.write_all(&data)
+        .await
+        .map_err(|_| ErrorCode::FileGone)?;
+    let _ = send.finish();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,12 +163,15 @@ mod tests {
         let msi = dir.path().join("a.msi");
         let root = crate::merkle::build_index(&src, &msi, &mut |_, _| {}).expect("index");
         let index = Index::open(&msi).expect("open");
+        let handle = Arc::new(File::open(&src).expect("open"));
         Arc::new(SharedFile {
             path: src,
             size: 5,
             mtime: None,
             index,
             index_path: msi,
+            handle,
+            permits: Arc::new(Semaphore::new(MAX_INFLIGHT_PER_OWNER)),
             meta: FileMeta {
                 name: cid.to_string(),
                 size: 5,

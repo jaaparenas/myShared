@@ -10,7 +10,9 @@ use tokio::sync::oneshot;
 use crate::error::ErrorCode;
 use crate::files::naming::sanitize_file_name;
 use crate::files::shared::SharedFiles;
-use crate::limits::{CHUNK_SIZE, HISTORY_LEN, HOST_MEMBER_ID, MAX_FILE_SIZE, MAX_MEMBERS};
+use crate::limits::{
+    CHUNK_SIZE, HISTORY_LEN, HOST_MEMBER_ID, MAX_FILE_SIZE, MAX_INFLIGHT_PER_REQUESTER, MAX_MEMBERS,
+};
 use crate::merkle;
 use crate::proto::messages::{
     ChatMessage, ClientMsg, FileId, FileMeta, MemberId, MemberInfo, MessageBody, MessageId,
@@ -107,6 +109,8 @@ pub(crate) struct HubState {
     pub direct_inflight: HashMap<MemberId, usize>,
     /// Files the host itself shares.
     pub shared: std::sync::Arc<SharedFiles>,
+    /// Sender to our own command channel (used by spawned serve tasks).
+    pub hub_tx: mpsc::Sender<HubCmd>,
     pub closed: bool,
 }
 
@@ -116,6 +120,7 @@ impl HubState {
         host_nickname: String,
         host_outbound: UnboundedSender<ServerMsg>,
         shared: std::sync::Arc<SharedFiles>,
+        hub_tx: mpsc::Sender<HubCmd>,
     ) -> Self {
         let host = MemberInfo {
             id: HOST_MEMBER_ID,
@@ -152,6 +157,7 @@ impl HubState {
             next_relay_id: 1,
             direct_inflight: HashMap::new(),
             shared,
+            hub_tx,
             closed: false,
         }
     }
@@ -299,11 +305,18 @@ impl HubState {
                 meta,
             } => self.on_offer_file(member, client_msg_id, meta, deferred),
             ClientMsg::Leave => self.remove_member(member, deferred),
+            ClientMsg::ChunkRequest {
+                req_id,
+                file_id,
+                index,
+            } => self.on_chunk_request(member, req_id, file_id, index, deferred),
+            ClientMsg::ChunkCancel { req_id } => self.on_chunk_cancel(member, req_id, deferred),
+            ClientMsg::ServeError { relay_id, code } => {
+                self.on_serve_error(member, relay_id, code, deferred)
+            }
             // Keepalive is handled by the connection tasks.
             ClientMsg::Ping { .. } | ClientMsg::Pong { .. } => {}
             ClientMsg::Join { .. } => self.protocol_violation(member, deferred),
-            // File and chunk messages are implemented in M3.
-            _ => self.send_error(member, ErrorCode::Internal, None, deferred),
         }
     }
 
@@ -349,6 +362,143 @@ impl HubState {
         self.next_message_id += 1;
         self.push_history(msg.clone());
         self.broadcast(ServerMsg::Message { msg }, deferred);
+    }
+
+    fn chunk_error(
+        &mut self,
+        member: MemberId,
+        req_id: u64,
+        code: ErrorCode,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        let msg = ServerMsg::ChunkError { req_id, code };
+        if let Some(dead) = self.send_to(member, msg) {
+            deferred.push(dead);
+        }
+    }
+
+    fn relays_of(&self, requester: MemberId) -> usize {
+        self.relays
+            .values()
+            .filter(|r| r.requester == requester)
+            .count()
+    }
+
+    fn on_chunk_request(
+        &mut self,
+        member: MemberId,
+        req_id: u64,
+        file_id: FileId,
+        index: u64,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        let Some(entry) = self.files.get(&file_id) else {
+            self.chunk_error(member, req_id, ErrorCode::FileGone, deferred);
+            return;
+        };
+        if entry.gone {
+            self.chunk_error(member, req_id, ErrorCode::FileGone, deferred);
+            return;
+        }
+        let owner = entry.owner;
+        let total_chunks = entry.meta.total_chunks;
+        if owner == member {
+            self.chunk_error(member, req_id, ErrorCode::Internal, deferred);
+            return;
+        }
+        if index >= total_chunks {
+            self.protocol_violation(member, deferred);
+            return;
+        }
+        let inflight =
+            self.direct_inflight.get(&member).copied().unwrap_or(0) + self.relays_of(member);
+        if inflight >= MAX_INFLIGHT_PER_REQUESTER {
+            self.chunk_error(member, req_id, ErrorCode::RateLimited, deferred);
+            return;
+        }
+
+        if owner != HOST_MEMBER_ID {
+            // Guest-owned files are relayed from T33 on.
+            self.chunk_error(member, req_id, ErrorCode::Internal, deferred);
+            return;
+        }
+
+        let Some(file) = self.shared.get(file_id) else {
+            self.chunk_error(member, req_id, ErrorCode::FileGone, deferred);
+            return;
+        };
+        let Some(conn) = self.members.get(&member).and_then(|s| s.conn.clone()) else {
+            self.chunk_error(member, req_id, ErrorCode::FileGone, deferred);
+            return;
+        };
+        *self.direct_inflight.entry(member).or_insert(0) += 1;
+        let hub_tx = self.hub_tx.clone();
+        tokio::spawn(async move {
+            let error = crate::files::shared::serve_chunk(&conn, req_id, file, index)
+                .await
+                .err();
+            let _ = hub_tx
+                .send(HubCmd::DirectDone {
+                    requester: member,
+                    req_id,
+                    error,
+                })
+                .await;
+        });
+    }
+
+    fn on_chunk_cancel(&mut self, member: MemberId, req_id: u64, deferred: &mut Vec<MemberId>) {
+        let matching: Vec<u64> = self
+            .relays
+            .iter()
+            .filter(|(_, r)| r.requester == member && r.req_id == req_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for relay_id in matching {
+            if let Some(relay) = self.relays.remove(&relay_id) {
+                let msg = ServerMsg::CancelServe { relay_id };
+                if let Some(dead) = self.send_to(relay.owner, msg) {
+                    deferred.push(dead);
+                }
+            }
+        }
+    }
+
+    fn on_serve_error(
+        &mut self,
+        owner: MemberId,
+        relay_id: u64,
+        code: ErrorCode,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        let Some(relay) = self.relays.get(&relay_id) else {
+            return;
+        };
+        if relay.owner != owner {
+            return;
+        }
+        let Some(relay) = self.relays.remove(&relay_id) else {
+            return;
+        };
+        self.chunk_error(relay.requester, relay.req_id, code, deferred);
+    }
+
+    fn on_direct_done(
+        &mut self,
+        requester: MemberId,
+        req_id: u64,
+        error: Option<ErrorCode>,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        if let Some(count) = self.direct_inflight.get_mut(&requester) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.direct_inflight.remove(&requester);
+            }
+        }
+        if let Some(code) = error {
+            self.chunk_error(requester, req_id, code, deferred);
+        }
     }
 
     fn on_offer_file(
@@ -586,7 +736,11 @@ async fn run_hub(mut st: HubState, mut rx: mpsc::Receiver<HubCmd>) {
             } => {
                 let _ = reply.send(st.take_relay(relay_id, owner));
             }
-            HubCmd::DirectDone { .. } => {}
+            HubCmd::DirectDone {
+                requester,
+                req_id,
+                error,
+            } => st.on_direct_done(requester, req_id, error, &mut deferred),
             HubCmd::Tick => st.tick(&mut deferred),
             HubCmd::Close { reply } => {
                 st.close(&mut deferred);
@@ -609,7 +763,7 @@ pub(crate) fn spawn_hub(
     shared: std::sync::Arc<SharedFiles>,
 ) -> (mpsc::Sender<HubCmd>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(4096);
-    let state = HubState::new(secret, host_nickname, host_outbound, shared);
+    let state = HubState::new(secret, host_nickname, host_outbound, shared, tx.clone());
 
     let tick_tx = tx.clone();
     tokio::spawn(async move {
@@ -658,7 +812,11 @@ mod tests {
     fn state() -> (HubState, mpsc::UnboundedReceiver<ServerMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let shared = std::sync::Arc::new(SharedFiles::new());
-        (HubState::new([0u8; 32], "Host".to_string(), tx, shared), rx)
+        let (hub_tx, _hub_rx) = mpsc::channel(16);
+        (
+            HubState::new([0u8; 32], "Host".to_string(), tx, shared, hub_tx),
+            rx,
+        )
     }
 
     fn text(cid: &str, t: &str) -> ClientMsg {
