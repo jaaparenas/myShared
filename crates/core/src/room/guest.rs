@@ -6,12 +6,16 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use std::collections::HashMap;
+
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, ErrorCode};
+use crate::files::download::DownloadRegistry;
 use crate::limits::{ALPN, HANDSHAKE_TIMEOUT, PEER_TIMEOUT, PING_INTERVAL, PROTOCOL_VERSION};
 use crate::net;
+use crate::proto::chunk_stream::read_header;
 use crate::proto::frame::{read_frame, write_frame};
 use crate::proto::messages::{ClientMsg, ServerMsg};
 use crate::room::adapter::{self, LocalCtx};
@@ -77,11 +81,17 @@ pub(crate) async fn join(
     let (client_tx, client_rx) = mpsc::channel::<ClientMsg>(1024);
     let cancel = CancellationToken::new();
     let shared = std::sync::Arc::new(crate::files::shared::SharedFiles::new());
+    let files_seen = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let registry = std::sync::Arc::new(DownloadRegistry::new());
+    let downloads = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
 
     let ctx = LocalCtx {
         me: you,
         events: events_tx.clone(),
         shared: shared.clone(),
+        files_seen: files_seen.clone(),
+        registry: registry.clone(),
+        downloads: downloads.clone(),
     };
     adapter::handle(
         &ctx,
@@ -104,6 +114,10 @@ pub(crate) async fn join(
         cfg,
         room_cache,
         shared: shared.clone(),
+        files_seen,
+        registry: registry.clone(),
+        downloads,
+        next_download_id: std::sync::atomic::AtomicU64::new(1),
         endpoint: endpoint.clone(),
         conn: Some(conn.clone()),
         closed: std::sync::atomic::AtomicBool::new(false),
@@ -114,12 +128,11 @@ pub(crate) async fn join(
     let reader = tokio::spawn(reader_task(
         recv,
         weak.clone(),
-        events_tx,
+        ctx.clone(),
         client_tx,
         cancel.clone(),
-        shared,
     ));
-    let uni = tokio::spawn(uni_acceptor(conn, cancel));
+    let uni = tokio::spawn(uni_acceptor(conn, registry, cancel));
 
     if let Ok(mut tasks) = room.inner.tasks.lock() {
         tasks.extend([writer, reader, uni]);
@@ -189,13 +202,10 @@ fn close_once(weak: &Weak<RoomInner>, reason: CloseReason) {
 async fn reader_task(
     mut recv: RecvStream,
     weak: Weak<RoomInner>,
-    events: UnboundedSender<RoomEvent>,
+    ctx: LocalCtx,
     client_tx: mpsc::Sender<ClientMsg>,
     cancel: CancellationToken,
-    shared: Arc<crate::files::shared::SharedFiles>,
 ) {
-    let me = weak.upgrade().map(|i| i.me).unwrap_or(0);
-    let ctx = LocalCtx { me, events, shared };
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -230,17 +240,61 @@ async fn reader_task(
     }
 }
 
-/// Placeholder until T32: incoming chunk streams are discarded.
-async fn uni_acceptor(conn: Connection, cancel: CancellationToken) {
+/// Reads incoming chunk streams and hands the data to the download registry.
+async fn uni_acceptor(
+    conn: Connection,
+    registry: Arc<DownloadRegistry>,
+    cancel: CancellationToken,
+) {
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
             r = conn.accept_uni() => match r {
-                Ok(mut stream) => {
-                    let _ = stream.stop(0u32.into());
+                Ok(stream) => {
+                    let reg = registry.clone();
+                    tokio::spawn(async move { handle_chunk_stream(stream, reg).await });
                 }
                 Err(_) => break,
             },
         }
     }
+}
+
+async fn handle_chunk_stream(
+    mut stream: iroh::endpoint::RecvStream,
+    registry: Arc<DownloadRegistry>,
+) {
+    let header = match read_header(&mut stream).await {
+        Ok(h) => h,
+        Err(_) => {
+            let _ = stream.stop(0u32.into());
+            return;
+        }
+    };
+    let Some((index, len)) = registry.lookup_len(header.id) else {
+        let _ = stream.stop(0u32.into());
+        return;
+    };
+    if header.index != index {
+        let _ = stream.stop(0u32.into());
+        return;
+    }
+    let mut data = vec![0u8; len];
+    if tokio::io::AsyncReadExt::read_exact(&mut stream, &mut data)
+        .await
+        .is_err()
+    {
+        let _ = stream.stop(0u32.into());
+        return;
+    }
+    // No extra bytes allowed after the chunk.
+    let mut extra = [0u8; 1];
+    match tokio::io::AsyncReadExt::read(&mut stream, &mut extra).await {
+        Ok(0) => {}
+        _ => {
+            let _ = stream.stop(0u32.into());
+            return;
+        }
+    }
+    registry.deliver(header.id, index, header.proof, data);
 }

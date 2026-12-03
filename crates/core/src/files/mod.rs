@@ -1,5 +1,6 @@
 //! File sharing helpers: naming, safe download paths.
 
+pub mod download;
 pub mod naming;
 pub mod shared;
 

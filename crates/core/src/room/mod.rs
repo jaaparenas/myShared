@@ -8,9 +8,10 @@ pub(crate) mod guest;
 pub(crate) mod host;
 pub(crate) mod hub;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, ErrorCode};
+use crate::files::download::{DownloadJob, DownloadRegistry, Requester};
 use crate::files::naming::sanitize_file_name;
 use crate::files::shared::{SharedFile, SharedFiles};
 use crate::index::Index;
@@ -25,9 +27,7 @@ use crate::limits::HOST_MEMBER_ID;
 use crate::limits::{CHUNK_SIZE, MAX_FILE_SIZE};
 use crate::merkle;
 use crate::net;
-use crate::proto::messages::{
-    ChatMessage, ClientMsg, ErrorCode as Code, FileId, FileMeta, MemberId, MemberInfo,
-};
+use crate::proto::messages::{ChatMessage, ClientMsg, FileId, FileMeta, MemberId, MemberInfo};
 use crate::ticket::Ticket;
 use crate::util::{normalize_nickname, normalize_text, valid_client_msg_id};
 
@@ -152,6 +152,13 @@ pub(crate) struct RoomInner {
     pub room_cache: PathBuf,
     /// Files this member shares (pending by client id, bound by file id).
     pub shared: Arc<SharedFiles>,
+    /// Files seen in this room: `file_id -> (owner, meta)`.
+    pub files_seen: Arc<std::sync::Mutex<HashMap<FileId, (MemberId, FileMeta)>>>,
+    /// In-flight chunk requests of this member.
+    pub registry: Arc<DownloadRegistry>,
+    /// Active downloads: `download_id -> (file_id, cancel token)`.
+    pub downloads: Arc<std::sync::Mutex<HashMap<DownloadId, (FileId, CancellationToken)>>>,
+    pub next_download_id: AtomicU64,
     pub endpoint: iroh::endpoint::Endpoint,
     /// Guest only: the control connection, used by `leave()`.
     #[allow(dead_code)]
@@ -302,12 +309,72 @@ impl Room {
         }
     }
 
-    pub async fn download(&self, _file_id: FileId) -> Result<DownloadId, CoreError> {
-        Err(CoreError::Code(Code::Internal))
+    /// Starts a download task and returns its id immediately.
+    pub async fn download(&self, file_id: FileId) -> Result<DownloadId, CoreError> {
+        if self.is_closed() {
+            return Err(ErrorCode::NotInRoom.into());
+        }
+        let found = {
+            let seen = match self.inner.files_seen.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            seen.get(&file_id).cloned()
+        };
+        let (owner, meta) = found.ok_or(CoreError::Code(ErrorCode::FileGone))?;
+        if owner == self.inner.me {
+            return Err(ErrorCode::Internal.into());
+        }
+        let requester = match &self.inner.link {
+            Link::Guest(tx) => Requester::Guest(tx.clone()),
+            Link::Host(tx) => Requester::Host(tx.clone()),
+        };
+        let download_id = self.inner.next_download_id.fetch_add(1, Ordering::SeqCst);
+        let cancel = self.inner.cancel.child_token();
+        {
+            let mut downloads = match self.inner.downloads.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            downloads.insert(download_id, (file_id, cancel.clone()));
+        }
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            let job = DownloadJob {
+                download_id,
+                file_id,
+                meta,
+                download_dir: inner.cfg.download_dir.clone(),
+                events: inner.events.clone(),
+                registry: inner.registry.clone(),
+                requester,
+                cancel,
+            };
+            crate::files::download::run_download(job).await;
+            let mut downloads = match inner.downloads.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            downloads.remove(&download_id);
+        });
+        Ok(download_id)
     }
 
-    pub async fn cancel_download(&self, _download_id: DownloadId) -> Result<(), CoreError> {
-        Err(CoreError::Code(Code::Internal))
+    pub async fn cancel_download(&self, download_id: DownloadId) -> Result<(), CoreError> {
+        let token = {
+            let downloads = match self.inner.downloads.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            downloads.get(&download_id).map(|(_, t)| t.clone())
+        };
+        match token {
+            Some(t) => {
+                t.cancel();
+                Ok(())
+            }
+            None => Err(ErrorCode::Internal.into()),
+        }
     }
 
     /// Host: closes the room for everyone. Guest: leaves. Idempotent.
@@ -374,6 +441,8 @@ pub async fn create_room(
     let ticket = Ticket::new(net::ticket_addr(&endpoint, &cfg.network), secret).encode();
 
     let shared = Arc::new(SharedFiles::new());
+    let files_seen = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let registry = Arc::new(DownloadRegistry::new());
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (host_out_tx, mut host_out_rx) = mpsc::unbounded_channel();
     let (hub_tx, hub_task) = hub::spawn_hub(secret, nickname, host_out_tx, shared.clone());
@@ -382,6 +451,9 @@ pub async fn create_room(
         me: HOST_MEMBER_ID,
         events: events_tx.clone(),
         shared: shared.clone(),
+        files_seen: files_seen.clone(),
+        registry: registry.clone(),
+        downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
     let adapter_task = tokio::spawn(async move {
         while let Some(msg) = host_out_rx.recv().await {
@@ -408,6 +480,10 @@ pub async fn create_room(
         cfg,
         room_cache,
         shared,
+        files_seen,
+        registry,
+        downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        next_download_id: AtomicU64::new(1),
         endpoint,
         conn: None,
         closed: AtomicBool::new(false),

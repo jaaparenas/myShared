@@ -84,3 +84,194 @@ async fn offer_reaches_everyone() {
     g1.leave().await;
     host_room.leave().await;
 }
+
+/// Waits for the file offer of `name` on `rx` and returns its id.
+async fn wait_file(
+    rx: &mut common::Events,
+    name: &str,
+) -> (u64, myshared_core::proto::messages::FileMeta) {
+    let ev = expect(rx, "file message", |e| {
+        matches!(
+            e,
+            RoomEvent::Message(m) if matches!(&m.body, MessageBody::File { meta, .. } if meta.name == name)
+        )
+    })
+    .await;
+    match ev {
+        RoomEvent::Message(m) => match m.body {
+            MessageBody::File { file_id, meta } => (file_id, meta),
+            _ => unreachable!(),
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_file_to_guest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host_room, mut host_rx) = host(dir.path(), "Host").await;
+    let (g1, mut g1_rx) = guest(dir.path(), "A", &host_room.ticket()).await;
+    expect(&mut host_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+    expect(&mut g1_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let src = write_random_file(dir.path(), "big.bin", 5 * 1024 * 1024 + 123);
+    host_room
+        .share_file("cid-big".to_string(), src.clone())
+        .await
+        .expect("share");
+
+    let (file_id, meta) = wait_file(&mut g1_rx, "big.bin").await;
+    assert_eq!(meta.size, 5 * 1024 * 1024 + 123);
+    assert_eq!(meta.total_chunks, 6);
+
+    g1.download(file_id).await.expect("download");
+
+    let ev = expect(&mut g1_rx, "download done", |e| {
+        matches!(
+            e,
+            RoomEvent::DownloadFinished { .. }
+                | RoomEvent::DownloadFailed { .. }
+                | RoomEvent::DownloadCancelled { .. }
+        )
+    })
+    .await;
+    match ev {
+        RoomEvent::DownloadFinished {
+            path, file_id: fid, ..
+        } => {
+            assert_eq!(fid, file_id);
+            assert_eq!(common::sha(&path), common::sha(&src));
+            assert!(path.starts_with(dir.path().join("A").join("downloads")));
+            assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("big.bin"));
+        }
+        other => panic!("download failed: {other:?}"),
+    }
+
+    host_room.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_downloads_same_name_dont_overwrite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host_room, mut host_rx) = host(dir.path(), "Host").await;
+    let (g1, mut g1_rx) = guest(dir.path(), "A", &host_room.ticket()).await;
+    expect(&mut host_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+    expect(&mut g1_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let src = write_random_file(dir.path(), "foto.jpg", 400_000);
+    host_room
+        .share_file("cid-f".to_string(), src.clone())
+        .await
+        .expect("share");
+    let (file_id, _meta) = wait_file(&mut g1_rx, "foto.jpg").await;
+
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        g1.download(file_id).await.expect("download");
+        let ev = expect(&mut g1_rx, "download done", |e| {
+            matches!(
+                e,
+                RoomEvent::DownloadFinished { .. } | RoomEvent::DownloadFailed { .. }
+            )
+        })
+        .await;
+        match ev {
+            RoomEvent::DownloadFinished { path, .. } => paths.push(path),
+            other => panic!("download failed: {other:?}"),
+        }
+    }
+    assert_eq!(
+        paths[0].file_name().and_then(|n| n.to_str()),
+        Some("foto.jpg")
+    );
+    assert_eq!(
+        paths[1].file_name().and_then(|n| n.to_str()),
+        Some("foto (1).jpg")
+    );
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(common::sha(&paths[0]), common::sha(&paths[1]));
+
+    host_room.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_download_removes_part() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host_room, mut host_rx) = host(dir.path(), "Host").await;
+    let (g1, mut g1_rx) = guest(dir.path(), "A", &host_room.ticket()).await;
+    expect(&mut host_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+    expect(&mut g1_rx, "welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let src = write_random_file(dir.path(), "huge.bin", 64 * 1024 * 1024);
+    host_room
+        .share_file("cid-h".to_string(), src)
+        .await
+        .expect("share");
+    let (file_id, _meta) = wait_file(&mut g1_rx, "huge.bin").await;
+
+    let download_id = g1.download(file_id).await.expect("download");
+    // Cancel right after the start event: a 64 MiB transfer cannot be done yet.
+    let ev = expect(&mut g1_rx, "started", |e| {
+        matches!(
+            e,
+            RoomEvent::DownloadStarted { .. }
+                | RoomEvent::DownloadProgress { .. }
+                | RoomEvent::DownloadFinished { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(
+            ev,
+            RoomEvent::DownloadStarted { .. } | RoomEvent::DownloadProgress { .. }
+        ),
+        "download finished before it could be cancelled: {ev:?}"
+    );
+    g1.cancel_download(download_id).await.expect("cancel");
+
+    let ev = expect(&mut g1_rx, "cancelled", |e| {
+        matches!(
+            e,
+            RoomEvent::DownloadCancelled { .. } | RoomEvent::DownloadFailed { .. }
+        )
+    })
+    .await;
+    match ev {
+        RoomEvent::DownloadCancelled {
+            download_id: id, ..
+        } => assert_eq!(id, download_id),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let downloads = dir.path().join("A").join("downloads");
+    let leftovers: Vec<_> = std::fs::read_dir(&downloads)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".part"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "part files left: {leftovers:?}");
+
+    host_room.leave().await;
+}
