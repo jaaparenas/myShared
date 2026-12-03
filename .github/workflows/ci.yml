@@ -10,8 +10,12 @@ env:
 
 jobs:
   verify:
-    name: verify (linux)
-    runs-on: ubuntu-22.04
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,10 +32,17 @@ jobs:
           cache-dependency-path: app/package-lock.json
 
       - name: Linux packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
 
-      - name: Verify
+      - name: Verify (unix)
+        if: runner.os != 'Windows'
         run: ./scripts/verify.sh
+
+      - name: Verify (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/verify.ps1

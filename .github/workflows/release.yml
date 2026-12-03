@@ -10,8 +10,12 @@ permissions:
 
 jobs:
   app:
-    name: app (linux)
-    runs-on: ubuntu-22.04
+    name: app (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,6 +30,7 @@ jobs:
           cache-dependency-path: app/package-lock.json
 
       - name: Linux packages
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
@@ -46,8 +51,14 @@ jobs:
           prerelease: false
 
   cli:
-    name: cli (linux)
-    runs-on: ubuntu-22.04
+    name: cli (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, asset: myshared-cli-linux-x86_64 }
+          - { os: windows-latest, asset: myshared-cli-windows-x86_64.exe }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,11 +69,16 @@ jobs:
       - name: Build CLI
         run: cargo build --release -p myshared-cli
 
-      - name: Stage binary
-        run: cp target/release/myshared-cli myshared-cli-linux-x86_64
+      - name: Stage binary (unix)
+        if: runner.os != 'Windows'
+        run: cp target/release/myshared-cli "${{ matrix.asset }}"
+
+      - name: Stage binary (windows)
+        if: runner.os == 'Windows'
+        run: Copy-Item target/release/myshared-cli.exe "${{ matrix.asset }}"
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
-          files: myshared-cli-linux-x86_64
+          files: ${{ matrix.asset }}
