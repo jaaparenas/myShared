@@ -3,7 +3,7 @@ import { ArrowDown } from "lucide-react";
 
 import { useT } from "../i18n";
 import { buildRows } from "../lib/grouping";
-import type { PendingItem, TimelineItem } from "../store/reducer";
+import type { FileState, PendingItem, TimelineItem } from "../store/reducer";
 import type { Member } from "../types";
 import { MessageBubble, PendingBubble } from "./MessageBubble";
 import { SystemLine } from "./SystemLine";
@@ -16,10 +16,25 @@ interface Props {
   me: number;
   members: Record<number, Member>;
   lang: string;
+  files: Record<number, FileState>;
   onRetry: (item: PendingItem) => void;
+  onDownload: (fileId: number) => void;
+  onCancelDownload: (downloadId: number) => void;
+  onRetryDownload: (fileId: number) => void;
 }
 
-export function MessageList({ timeline, pending, me, members, lang, onRetry }: Props) {
+export function MessageList({
+  timeline,
+  pending,
+  me,
+  members,
+  lang,
+  files,
+  onRetry,
+  onDownload,
+  onCancelDownload,
+  onRetryDownload,
+}: Props) {
   const t = useT();
   const listRef = useRef<HTMLDivElement>(null);
   const atBottom = useRef(true);
@@ -112,6 +127,14 @@ export function MessageList({ timeline, pending, me, members, lang, onRetry }: P
               duplicateNickname={duplicateNicknames.has(row.message.fromNickname)}
               lang={lang}
               members={members}
+              fileState={
+                row.message.body.kind === "file"
+                  ? files[row.message.body.fileId]
+                  : undefined
+              }
+              onDownload={onDownload}
+              onCancel={onCancelDownload}
+              onRetry={onRetryDownload}
             />
           );
         })}
