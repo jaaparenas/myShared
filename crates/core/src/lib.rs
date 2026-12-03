@@ -16,5 +16,5 @@ pub mod util;
 
 pub use error::{CoreError, ErrorCode, ProtoError};
 pub use proto::messages::*;
-pub use room::NetworkMode;
+pub use room::*;
 pub use ticket::Ticket;
