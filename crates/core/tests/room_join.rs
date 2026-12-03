@@ -75,3 +75,84 @@ async fn guest_joins_and_both_see_members() {
     guest.leave().await;
     host.leave().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_secret_rejected() {
+    use myshared_core::{ErrorCode, Ticket};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, mut host_rx) = host(dir.path(), "Ana").await;
+    expect(&mut host_rx, "host Welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let real = Ticket::decode(&host.ticket()).expect("decode ticket");
+    let forged = Ticket::new(real.addr().clone(), [0xAA; 32]).encode();
+    let err = common::join_err(&forged, common::cfg(dir.path(), "Bea")).await;
+    assert_eq!(err.code(), ErrorCode::BadSecret);
+
+    host.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_nickname_rejected() {
+    use myshared_core::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, mut host_rx) = host(dir.path(), "Ana").await;
+    expect(&mut host_rx, "host Welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let ticket = host.ticket();
+    for bad in ["", "   ", &"x".repeat(33)] {
+        let err = common::join_err(&ticket, common::cfg(dir.path(), bad)).await;
+        assert_eq!(err.code(), ErrorCode::BadNickname, "nickname {bad:?}");
+    }
+
+    host.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_ticket_rejected() {
+    use myshared_core::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let err = common::join_err("myshared:v1:AAAAAAAA", common::cfg(dir.path(), "Bea")).await;
+    assert_eq!(err.code(), ErrorCode::UnsupportedVersion);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn room_full() {
+    use myshared_core::limits::MAX_MEMBERS;
+    use myshared_core::ErrorCode;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (host, mut host_rx) = host(dir.path(), "Host").await;
+    expect(&mut host_rx, "host Welcome", |e| {
+        matches!(e, RoomEvent::Welcome { .. })
+    })
+    .await;
+
+    let ticket = host.ticket();
+    let mut guests = Vec::new();
+    for i in 1..MAX_MEMBERS {
+        let (room, mut rx) = common::guest(dir.path(), &format!("g{i}"), &ticket).await;
+        expect(&mut rx, "guest Welcome", |e| {
+            matches!(e, RoomEvent::Welcome { .. })
+        })
+        .await;
+        guests.push(room);
+    }
+    assert_eq!(guests.len(), MAX_MEMBERS - 1);
+
+    let err = common::join_err(&ticket, common::cfg(dir.path(), "late")).await;
+    assert_eq!(err.code(), ErrorCode::RoomFull);
+
+    for g in guests {
+        g.leave().await;
+    }
+    host.leave().await;
+}

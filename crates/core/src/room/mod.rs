@@ -281,19 +281,27 @@ impl Room {
 
     /// Host: closes the room for everyone. Guest: leaves. Idempotent.
     pub async fn leave(&self) {
-        if self.is_closed() {
-            return;
-        }
-        self.inner.closed.store(true, Ordering::SeqCst);
-
-        if let Link::Host(tx) = &self.inner.link {
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            if tx
-                .send(hub::HubCmd::Close { reply: reply_tx })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(3), reply_rx).await;
+        let already_closed = self.inner.closed.swap(true, Ordering::SeqCst);
+        match &self.inner.link {
+            Link::Host(tx) => {
+                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                if tx
+                    .send(hub::HubCmd::Close { reply: reply_tx })
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), reply_rx).await;
+                    // Let every guest writer flush `RoomClosed` before the
+                    // endpoint (and with it all connections) is closed.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+            Link::Guest(tx) => {
+                let _ = tx.try_send(ClientMsg::Leave);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(conn) = &self.inner.conn {
+                    conn.close(0u32.into(), b"leave");
+                }
             }
         }
         let _ = tokio::time::timeout(Duration::from_secs(3), self.inner.endpoint.close()).await;
@@ -302,9 +310,11 @@ impl Room {
             task.abort();
         }
         let _ = std::fs::remove_dir_all(&self.inner.room_cache);
-        let _ = self.inner.events.send(RoomEvent::Closed {
-            reason: CloseReason::YouLeft,
-        });
+        if !already_closed {
+            let _ = self.inner.events.send(RoomEvent::Closed {
+                reason: CloseReason::YouLeft,
+            });
+        }
     }
 
     /// Test-only: kills every host task and the endpoint without sending

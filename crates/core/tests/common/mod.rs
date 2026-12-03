@@ -27,6 +27,14 @@ pub async fn guest(dir: &Path, nick: &str, ticket: &str) -> (Room, Events) {
     join_room(ticket, cfg(dir, nick)).await.expect("join_room")
 }
 
+/// Joins a room that must fail, returning the error.
+pub async fn join_err(ticket: &str, cfg: RoomConfig) -> myshared_core::CoreError {
+    match join_room(ticket, cfg).await {
+        Ok(_) => panic!("join_room should have failed"),
+        Err(e) => e,
+    }
+}
+
 /// Waits up to 10 s for an event matching `f`, recording everything else.
 pub async fn expect<F>(rx: &mut Events, what: &str, f: F) -> RoomEvent
 where
