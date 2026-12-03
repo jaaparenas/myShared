@@ -1,9 +1,12 @@
 //! Local adapter: turns the local member's `ServerMsg` stream into `RoomEvent`s
 //! (`docs/ARCHITECTURE.md` §3.6).
 
+use std::sync::Arc;
+
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::proto::messages::{MemberId, ServerMsg};
+use crate::files::shared::SharedFiles;
+use crate::proto::messages::{MemberId, MessageBody, ServerMsg};
 use crate::room::RoomEvent;
 
 /// Context of the local member (host or guest).
@@ -12,6 +15,7 @@ use crate::room::RoomEvent;
 pub(crate) struct LocalCtx {
     pub me: MemberId,
     pub events: UnboundedSender<RoomEvent>,
+    pub shared: Arc<SharedFiles>,
 }
 
 impl LocalCtx {
@@ -33,7 +37,17 @@ pub(crate) fn handle(ctx: &LocalCtx, msg: ServerMsg) {
             history,
             gone_files,
         }),
-        ServerMsg::Message { msg } => ctx.emit(RoomEvent::Message(msg)),
+        ServerMsg::Message { msg } => {
+            // Our own offer came back: bind the client id to the assigned FileId.
+            if msg.from == ctx.me {
+                if let (MessageBody::File { file_id, .. }, Some(cid)) =
+                    (&msg.body, msg.client_msg_id.as_deref())
+                {
+                    let _ = ctx.shared.bind(cid, *file_id);
+                }
+            }
+            ctx.emit(RoomEvent::Message(msg))
+        }
         ServerMsg::MemberJoined { member } => ctx.emit(RoomEvent::MemberJoined(member)),
         ServerMsg::MemberLeft { member_id } => ctx.emit(RoomEvent::MemberLeft { member_id }),
         ServerMsg::MemberUpdated {

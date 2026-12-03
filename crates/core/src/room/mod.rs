@@ -18,13 +18,18 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CoreError, ErrorCode};
+use crate::files::naming::sanitize_file_name;
+use crate::files::shared::{SharedFile, SharedFiles};
+use crate::index::Index;
 use crate::limits::HOST_MEMBER_ID;
+use crate::limits::{CHUNK_SIZE, MAX_FILE_SIZE};
+use crate::merkle;
 use crate::net;
 use crate::proto::messages::{
-    ChatMessage, ClientMsg, ErrorCode as Code, FileId, MemberId, MemberInfo,
+    ChatMessage, ClientMsg, ErrorCode as Code, FileId, FileMeta, MemberId, MemberInfo,
 };
 use crate::ticket::Ticket;
-use crate::util::{normalize_nickname, normalize_text};
+use crate::util::{normalize_nickname, normalize_text, valid_client_msg_id};
 
 pub type DownloadId = u64;
 
@@ -145,6 +150,8 @@ pub(crate) struct RoomInner {
     #[allow(dead_code)] // read by the guest client in T23
     pub cfg: RoomConfig,
     pub room_cache: PathBuf,
+    /// Files this member shares (pending by client id, bound by file id).
+    pub shared: Arc<SharedFiles>,
     pub endpoint: iroh::endpoint::Endpoint,
     /// Guest only: the control connection, used by `leave()`.
     #[allow(dead_code)]
@@ -231,12 +238,36 @@ impl Room {
     }
 
     /// Validates the path, spawns indexing (ShareProgress events), then sends the offer.
-    pub async fn share_file(
-        &self,
-        _client_msg_id: String,
-        _path: PathBuf,
-    ) -> Result<(), CoreError> {
-        Err(CoreError::Code(Code::Internal))
+    /// Validates the path, spawns indexing (ShareProgress events), then sends the offer.
+    pub async fn share_file(&self, client_msg_id: String, path: PathBuf) -> Result<(), CoreError> {
+        if self.is_closed() {
+            return Err(ErrorCode::NotInRoom.into());
+        }
+        if !valid_client_msg_id(&client_msg_id) {
+            return Err(ErrorCode::Internal.into());
+        }
+        let meta = std::fs::metadata(&path)?;
+        if meta.is_dir() {
+            return Err(ErrorCode::IsDirectory.into());
+        }
+        if meta.len() == 0 {
+            return Err(ErrorCode::FileEmpty.into());
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(ErrorCode::FileTooLarge.into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(sanitize_file_name)
+            .ok_or(ErrorCode::Internal)?;
+        let size = meta.len();
+        let mtime = meta.modified().ok();
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            indexing_task(inner, client_msg_id, path, name, size, mtime).await;
+        });
+        Ok(())
     }
 
     pub async fn set_nickname(&self, nickname: String) -> Result<(), CoreError> {
@@ -342,13 +373,15 @@ pub async fn create_room(
     let secret: [u8; 32] = rand::random();
     let ticket = Ticket::new(net::ticket_addr(&endpoint, &cfg.network), secret).encode();
 
+    let shared = Arc::new(SharedFiles::new());
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (host_out_tx, mut host_out_rx) = mpsc::unbounded_channel();
-    let (hub_tx, hub_task) = hub::spawn_hub(secret, nickname, host_out_tx);
+    let (hub_tx, hub_task) = hub::spawn_hub(secret, nickname, host_out_tx, shared.clone());
 
     let ctx = adapter::LocalCtx {
         me: HOST_MEMBER_ID,
         events: events_tx.clone(),
+        shared: shared.clone(),
     };
     let adapter_task = tokio::spawn(async move {
         while let Some(msg) = host_out_rx.recv().await {
@@ -374,6 +407,7 @@ pub async fn create_room(
         tasks: std::sync::Mutex::new(vec![hub_task, adapter_task, accept_task]),
         cfg,
         room_cache,
+        shared,
         endpoint,
         conn: None,
         closed: AtomicBool::new(false),
@@ -387,4 +421,103 @@ pub async fn join_room(
     cfg: RoomConfig,
 ) -> Result<(Room, UnboundedReceiver<RoomEvent>), CoreError> {
     guest::join(ticket, cfg).await
+}
+
+/// Indexes a file in the background, then offers it to the room.
+async fn indexing_task(
+    inner: Arc<RoomInner>,
+    client_msg_id: String,
+    path: PathBuf,
+    name: String,
+    size: u64,
+    mtime: Option<std::time::SystemTime>,
+) {
+    let index_path = inner.room_cache.join(format!("{client_msg_id}.msi"));
+    let events = inner.events.clone();
+    let cid_for_progress = client_msg_id.clone();
+    let src = path.clone();
+    let out = index_path.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut last = std::time::Instant::now();
+        let mut callback = |hashed: u64, total: u64| {
+            let now = std::time::Instant::now();
+            if now.duration_since(last) >= Duration::from_millis(200) || hashed >= total {
+                last = now;
+                let _ = events.send(RoomEvent::ShareProgress {
+                    client_msg_id: cid_for_progress.clone(),
+                    hashed_bytes: hashed,
+                    total_bytes: total,
+                });
+            }
+        };
+        merkle::build_index(&src, &out, &mut callback)
+    })
+    .await;
+
+    let root = match res {
+        Ok(Ok(root)) => root,
+        Ok(Err(err)) => {
+            let _ = inner.events.send(RoomEvent::ShareFailed {
+                client_msg_id,
+                code: err.code(),
+            });
+            return;
+        }
+        Err(_) => {
+            let _ = inner.events.send(RoomEvent::ShareFailed {
+                client_msg_id,
+                code: ErrorCode::Internal,
+            });
+            return;
+        }
+    };
+
+    let index = match Index::open(&index_path) {
+        Ok(index) => index,
+        Err(err) => {
+            let _ = inner.events.send(RoomEvent::ShareFailed {
+                client_msg_id,
+                code: err.code(),
+            });
+            return;
+        }
+    };
+    let chunk_size_u64 = u64::from(CHUNK_SIZE);
+    let meta = FileMeta {
+        name,
+        size,
+        chunk_size: CHUNK_SIZE,
+        total_chunks: merkle::n_chunks(size, chunk_size_u64),
+        root,
+    };
+    let file = Arc::new(SharedFile {
+        path,
+        size,
+        mtime,
+        index,
+        index_path,
+        meta: meta.clone(),
+    });
+    inner.shared.add_pending(client_msg_id.clone(), file);
+
+    let offer = ClientMsg::OfferFile {
+        client_msg_id,
+        meta,
+    };
+    let sent = match &inner.link {
+        Link::Host(tx) => tx
+            .send(hub::HubCmd::FromMember {
+                member: HOST_MEMBER_ID,
+                msg: offer,
+            })
+            .await
+            .is_ok(),
+        Link::Guest(tx) => tx.send(offer).await.is_ok(),
+    };
+    if !sent {
+        let _ = inner.events.send(RoomEvent::ShareFailed {
+            client_msg_id: String::new(),
+            code: ErrorCode::NotInRoom,
+        });
+    }
 }

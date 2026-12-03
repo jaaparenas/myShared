@@ -76,10 +76,12 @@ pub(crate) async fn join(
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (client_tx, client_rx) = mpsc::channel::<ClientMsg>(1024);
     let cancel = CancellationToken::new();
+    let shared = std::sync::Arc::new(crate::files::shared::SharedFiles::new());
 
     let ctx = LocalCtx {
         me: you,
         events: events_tx.clone(),
+        shared: shared.clone(),
     };
     adapter::handle(
         &ctx,
@@ -101,6 +103,7 @@ pub(crate) async fn join(
         tasks: std::sync::Mutex::new(Vec::new()),
         cfg,
         room_cache,
+        shared: shared.clone(),
         endpoint: endpoint.clone(),
         conn: Some(conn.clone()),
         closed: std::sync::atomic::AtomicBool::new(false),
@@ -114,6 +117,7 @@ pub(crate) async fn join(
         events_tx,
         client_tx,
         cancel.clone(),
+        shared,
     ));
     let uni = tokio::spawn(uni_acceptor(conn, cancel));
 
@@ -188,9 +192,10 @@ async fn reader_task(
     events: UnboundedSender<RoomEvent>,
     client_tx: mpsc::Sender<ClientMsg>,
     cancel: CancellationToken,
+    shared: Arc<crate::files::shared::SharedFiles>,
 ) {
     let me = weak.upgrade().map(|i| i.me).unwrap_or(0);
-    let ctx = LocalCtx { me, events };
+    let ctx = LocalCtx { me, events, shared };
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => break,

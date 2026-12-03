@@ -8,7 +8,10 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio::sync::oneshot;
 
 use crate::error::ErrorCode;
-use crate::limits::{HISTORY_LEN, HOST_MEMBER_ID, MAX_MEMBERS};
+use crate::files::naming::sanitize_file_name;
+use crate::files::shared::SharedFiles;
+use crate::limits::{CHUNK_SIZE, HISTORY_LEN, HOST_MEMBER_ID, MAX_FILE_SIZE, MAX_MEMBERS};
+use crate::merkle;
 use crate::proto::messages::{
     ChatMessage, ClientMsg, FileId, FileMeta, MemberId, MemberInfo, MessageBody, MessageId,
     ServerMsg,
@@ -102,6 +105,8 @@ pub(crate) struct HubState {
     pub relays: HashMap<u64, RelayEntry>,
     pub next_relay_id: u64,
     pub direct_inflight: HashMap<MemberId, usize>,
+    /// Files the host itself shares.
+    pub shared: std::sync::Arc<SharedFiles>,
     pub closed: bool,
 }
 
@@ -110,6 +115,7 @@ impl HubState {
         secret: [u8; 32],
         host_nickname: String,
         host_outbound: UnboundedSender<ServerMsg>,
+        shared: std::sync::Arc<SharedFiles>,
     ) -> Self {
         let host = MemberInfo {
             id: HOST_MEMBER_ID,
@@ -145,6 +151,7 @@ impl HubState {
             relays: HashMap::new(),
             next_relay_id: 1,
             direct_inflight: HashMap::new(),
+            shared,
             closed: false,
         }
     }
@@ -287,6 +294,10 @@ impl HubState {
                 text,
             } => self.on_send_text(member, client_msg_id, text, deferred),
             ClientMsg::SetNickname { nickname } => self.on_set_nickname(member, nickname, deferred),
+            ClientMsg::OfferFile {
+                client_msg_id,
+                meta,
+            } => self.on_offer_file(member, client_msg_id, meta, deferred),
             ClientMsg::Leave => self.remove_member(member, deferred),
             // Keepalive is handled by the connection tasks.
             ClientMsg::Ping { .. } | ClientMsg::Pong { .. } => {}
@@ -334,6 +345,78 @@ impl HubState {
             ts: now_ms(),
             client_msg_id: Some(client_msg_id),
             body: MessageBody::Text { text },
+        };
+        self.next_message_id += 1;
+        self.push_history(msg.clone());
+        self.broadcast(ServerMsg::Message { msg }, deferred);
+    }
+
+    fn on_offer_file(
+        &mut self,
+        member: MemberId,
+        client_msg_id: String,
+        meta: FileMeta,
+        deferred: &mut Vec<MemberId>,
+    ) {
+        if !valid_client_msg_id(&client_msg_id) {
+            self.protocol_violation(member, deferred);
+            return;
+        }
+        if !self.take_token(member) {
+            self.send_error(
+                member,
+                ErrorCode::RateLimited,
+                Some(client_msg_id),
+                deferred,
+            );
+            return;
+        }
+        // A name that does not survive sanitising unchanged is a protocol violation.
+        if sanitize_file_name(&meta.name).as_deref() != Some(meta.name.as_str()) {
+            self.protocol_violation(member, deferred);
+            return;
+        }
+        if meta.chunk_size != CHUNK_SIZE {
+            self.protocol_violation(member, deferred);
+            return;
+        }
+        if meta.size == 0 {
+            self.send_error(member, ErrorCode::FileEmpty, Some(client_msg_id), deferred);
+            return;
+        }
+        if meta.size > MAX_FILE_SIZE {
+            self.send_error(
+                member,
+                ErrorCode::FileTooLarge,
+                Some(client_msg_id),
+                deferred,
+            );
+            return;
+        }
+        if meta.total_chunks != merkle::n_chunks(meta.size, u64::from(meta.chunk_size)) {
+            self.protocol_violation(member, deferred);
+            return;
+        }
+        let Some(nick) = self.members.get(&member).map(|s| s.info.nickname.clone()) else {
+            return;
+        };
+        let file_id = self.next_file_id;
+        self.next_file_id += 1;
+        self.files.insert(
+            file_id,
+            FileEntry {
+                owner: member,
+                meta: meta.clone(),
+                gone: false,
+            },
+        );
+        let msg = ChatMessage {
+            id: self.next_message_id,
+            from: member,
+            from_nickname: nick,
+            ts: now_ms(),
+            client_msg_id: Some(client_msg_id),
+            body: MessageBody::File { file_id, meta },
         };
         self.next_message_id += 1;
         self.push_history(msg.clone());
@@ -523,9 +606,10 @@ pub(crate) fn spawn_hub(
     secret: [u8; 32],
     host_nickname: String,
     host_outbound: UnboundedSender<ServerMsg>,
+    shared: std::sync::Arc<SharedFiles>,
 ) -> (mpsc::Sender<HubCmd>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(4096);
-    let state = HubState::new(secret, host_nickname, host_outbound);
+    let state = HubState::new(secret, host_nickname, host_outbound, shared);
 
     let tick_tx = tx.clone();
     tokio::spawn(async move {
@@ -573,7 +657,8 @@ mod tests {
 
     fn state() -> (HubState, mpsc::UnboundedReceiver<ServerMsg>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (HubState::new([0u8; 32], "Host".to_string(), tx), rx)
+        let shared = std::sync::Arc::new(SharedFiles::new());
+        (HubState::new([0u8; 32], "Host".to_string(), tx, shared), rx)
     }
 
     fn text(cid: &str, t: &str) -> ClientMsg {
