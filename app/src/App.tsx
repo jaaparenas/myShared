@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { Toasts } from "./components/Toasts";
 import { LangContext, detectLang, type Lang } from "./i18n";
+import { ChatScreen } from "./screens/ChatScreen";
 import { ConnectingScreen } from "./screens/ConnectingScreen";
 import { EndedScreen } from "./screens/EndedScreen";
 import { WelcomeScreen, saveNickname } from "./screens/WelcomeScreen";
@@ -97,12 +98,7 @@ function Shell() {
         <ConnectingScreen mode={state.connecting} onCancel={onCancel} />
       ) : null}
 
-      {state.screen === "chat" ? (
-        // The real chat screen arrives in T61.
-        <div className="screen-center">
-          <h2 className="screen-title">myshared</h2>
-        </div>
-      ) : null}
+      {state.screen === "chat" ? <ChatScreen /> : null}
 
       {state.screen === "ended" ? (
         <EndedScreen

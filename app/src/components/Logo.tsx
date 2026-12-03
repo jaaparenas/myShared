@@ -19,7 +19,7 @@ export function Logo({ size = 56 }: { size?: number }) {
       <rect width="64" height="64" rx="16" fill="url(#myshared-logo-gradient)" />
       <path
         d="M18 22a6 6 0 0 1 6-6h16a6 6 0 0 1 6 6v12a6 6 0 0 1-6 6H29l-8 7v-7h-3z"
-        fill="#ffffff"
+        fill="var(--on-accent)"
         opacity="0.96"
       />
       <circle cx="27" cy="28" r="3" fill="var(--accent)" />

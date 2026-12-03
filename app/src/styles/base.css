@@ -62,7 +62,7 @@ textarea {
 .btn-primary {
   border: 0;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .btn-primary:hover {
@@ -72,7 +72,7 @@ textarea {
 .btn-danger {
   border: 0;
   background: var(--danger);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .btn-ghost {
