@@ -1,20 +1,14 @@
 [package]
-name = "myshared"
+name = "myshared-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Encrypted, resumable peer-to-peer file transfer over QUIC"
+description = "Headless terminal client for myshared"
 
 [[bin]]
-name = "myshared"
+name = "myshared-cli"
 path = "src/main.rs"
 
 [dependencies]
 myshared-core = { path = "../core" }
-anyhow.workspace = true
-clap.workspace = true
-indicatif.workspace = true
-tokio.workspace = true
-tracing.workspace = true
-tracing-subscriber.workspace = true
