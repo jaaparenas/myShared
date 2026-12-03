@@ -7,6 +7,7 @@ export type Action =
   | { type: "connectStart"; mode: "create" | "join" }
   | { type: "connectFailed"; code: ErrorCode }
   | { type: "connectCancelled" }
+  | { type: "dismissError" }
   | { type: "roomInfo"; info: RoomInfo }
   | { type: "roomEvent"; env: EventEnvelope }
   | { type: "localSendText"; clientMsgId: string; text: string; ts: number }

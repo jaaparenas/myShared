@@ -355,6 +355,9 @@ export function reducer(state: State, action: Action): State {
     case "connectCancelled":
       return { ...state, screen: "welcome", connecting: null };
 
+    case "dismissError":
+      return { ...state, error: null };
+
     case "roomInfo": {
       const info: RoomInfo = action.info;
       let next: State = {
