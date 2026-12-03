@@ -126,7 +126,7 @@ We want you to understand exactly what myshared does and does not protect:
 ### 📦 Install a ready-made build
 
 Download the installer for your system from the
-[**Releases**](https://github.com/OWNER/myshared/releases) page:
+[**Releases**](https://github.com/jaaparenas/myShared/releases) page:
 
 | System | File |
 |---|---|
@@ -203,8 +203,8 @@ sudo pacman -Syu --needed webkit2gtk-4.1 base-devel curl wget file openssl \
 #### 2. Get the code and run it
 
 ```bash
-git clone https://github.com/OWNER/myshared.git
-cd myshared/app
+git clone https://github.com/jaaparenas/myShared.git
+cd myShared/app
 npm install
 npm run tauri dev
 ```
@@ -215,7 +215,7 @@ myshared window opens.
 #### 3. Build an installer for your system (optional)
 
 ```bash
-cd myshared/app
+cd myShared/app
 npm run tauri build
 ```
 
@@ -409,7 +409,7 @@ Queremos que entiendas exactamente qué protege myshared y qué no:
 ### 📦 Instalar una versión lista para usar
 
 Descarga el instalador para tu sistema desde la página de
-[**Releases**](https://github.com/OWNER/myshared/releases):
+[**Releases**](https://github.com/jaaparenas/myShared/releases):
 
 | Sistema | Archivo |
 |---|---|
@@ -487,8 +487,8 @@ sudo pacman -Syu --needed webkit2gtk-4.1 base-devel curl wget file openssl \
 #### 2. Descarga el código y ejecútalo
 
 ```bash
-git clone https://github.com/OWNER/myshared.git
-cd myshared/app
+git clone https://github.com/jaaparenas/myShared.git
+cd myShared/app
 npm install
 npm run tauri dev
 ```
@@ -499,7 +499,7 @@ abre la ventana de myshared.
 #### 3. Genera un instalador para tu sistema (opcional)
 
 ```bash
-cd myshared/app
+cd myShared/app
 npm run tauri build
 ```
 

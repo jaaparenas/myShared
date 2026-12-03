@@ -7,7 +7,7 @@ version = "2.0.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-repository = "https://github.com/OWNER/myshared"
+repository = "https://github.com/jaaparenas/myShared"
 
 [workspace.dependencies]
 anyhow = "1"
