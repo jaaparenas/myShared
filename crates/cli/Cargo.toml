@@ -1,0 +1,20 @@
+[package]
+name = "myshared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Encrypted, resumable peer-to-peer file transfer over QUIC"
+
+[[bin]]
+name = "myshared"
+path = "src/main.rs"
+
+[dependencies]
+myshared-core = { path = "../core" }
+anyhow.workspace = true
+clap.workspace = true
+indicatif.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

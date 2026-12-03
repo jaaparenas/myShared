@@ -1,0 +1,11 @@
+/target
+/dist
+/obj
+*.part
+.DS_Store
+Thumbs.db
+/app/node_modules
+/app/dist
+/app/src-tauri/gen/schemas
+*.log
+.env

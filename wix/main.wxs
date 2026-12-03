@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Minimal WiX v3 template for the Windows .msi.
+
+  Build (see scripts/package-windows.ps1):
+    candle.exe -arch x64 -dVersion=0.1.0 -dSourceDir=target\release -out obj\ wix\main.wxs
+    light.exe  -out myshared-0.1.0-x86_64.msi obj\main.wixobj
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="myshared"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="Jorge"
+           UpgradeCode="8f3c2a64-1b7e-4f0d-9a55-2c6e7d4b1f38">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Description="Encrypted peer-to-peer file transfer" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of myshared is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="myshared" />
+      </Directory>
+    </Directory>
+
+    <!-- The executable itself. -->
+    <Component Id="MainExecutable" Guid="*" Directory="INSTALLFOLDER">
+      <File Id="mysharedExe"
+            Name="myshared.exe"
+            Source="$(var.SourceDir)\myshared.exe"
+            KeyPath="yes" />
+    </Component>
+
+    <!-- Adds the install directory to the system PATH. -->
+    <Component Id="PathEntry" Guid="*" Directory="INSTALLFOLDER">
+      <Environment Id="PathEnv"
+                   Name="PATH"
+                   Action="set"
+                   Part="last"
+                   System="yes"
+                   Value="[INSTALLFOLDER]" />
+      <RegistryValue Root="HKLM"
+                     Key="Software\myshared"
+                     Name="installed"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainFeature" Title="myshared" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="PathEntry" />
+    </Feature>
+  </Product>
+</Wix>
