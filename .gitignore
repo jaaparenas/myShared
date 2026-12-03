@@ -9,3 +9,5 @@ Thumbs.db
 /app/src-tauri/gen/schemas
 *.log
 .env
+# internal working documents (kept locally, never published)
+/docs

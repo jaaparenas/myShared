@@ -255,7 +255,6 @@ Type text to chat. Commands: `/share <path>`, `/get <file_id>`,
 crates/core   Rust core: networking (iroh), protocol, rooms, file transfer
 crates/cli    Headless terminal client
 app/          Desktop app: React + TypeScript UI (src/) and Tauri v2 shell (src-tauri/)
-docs/         Specification, architecture, protocol, UI spec, tasks
 ```
 
 - Full check (lint, tests, build): `./scripts/verify.sh` (Linux/macOS) or
@@ -263,9 +262,7 @@ docs/         Specification, architecture, protocol, UI spec, tasks
 - Two instances on one machine without internet:
   `MYSHARED_NETWORK=local npm run tauri dev` (PowerShell:
   `$env:MYSHARED_NETWORK="local"; npm run tauri dev`).
-- Start reading at [`docs/SPEC.md`](docs/SPEC.md) and
-  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Coding agents: see
-  [`AGENTS.md`](AGENTS.md).
+- Coding agents: see [`AGENTS.md`](AGENTS.md).
 
 ### ❓ FAQ
 
@@ -540,7 +537,6 @@ Escribe texto para chatear. Comandos: `/share <ruta>`, `/get <file_id>`,
 crates/core   Núcleo en Rust: red (iroh), protocolo, salas, transferencia de archivos
 crates/cli    Cliente de terminal
 app/          App de escritorio: interfaz React + TypeScript (src/) y Tauri v2 (src-tauri/)
-docs/         Especificación, arquitectura, protocolo, interfaz, tareas
 ```
 
 - Verificación completa (lint, tests, build): `./scripts/verify.sh`
@@ -548,9 +544,7 @@ docs/         Especificación, arquitectura, protocolo, interfaz, tareas
 - Dos instancias en el mismo equipo sin internet:
   `MYSHARED_NETWORK=local npm run tauri dev` (PowerShell:
   `$env:MYSHARED_NETWORK="local"; npm run tauri dev`).
-- Empieza leyendo [`docs/SPEC.md`](docs/SPEC.md) y
-  [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Agentes de código: ver
-  [`AGENTS.md`](AGENTS.md).
+- Agentes de código: ver [`AGENTS.md`](AGENTS.md).
 
 ### ❓ Preguntas frecuentes
 
