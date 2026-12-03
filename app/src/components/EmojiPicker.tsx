@@ -1,5 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Search, X } from "lucide-react";
+import {
+  Clock,
+  Coffee,
+  Hash,
+  Lightbulb,
+  PawPrint,
+  Plane,
+  Search,
+  Smile,
+  Trophy,
+  Users,
+  X,
+  type LucideIcon,
+} from "lucide-react";
 
 import { CATEGORY_LABEL_KEYS, CATEGORIES, EMOJI, searchEmoji, type Category } from "../data/emoji";
 import { useT } from "../i18n";
@@ -15,6 +28,19 @@ interface Props {
 }
 
 type Tab = "recent" | Category;
+
+const CATEGORY_ICONS: Record<Category, LucideIcon> = {
+  smileys: Smile,
+  people: Users,
+  animals: PawPrint,
+  food: Coffee,
+  activities: Trophy,
+  travel: Plane,
+  objects: Lightbulb,
+  symbols: Hash,
+};
+
+const RECENT_ICON = Clock;
 
 export function EmojiPicker({ lang, onPick, onClose }: Props) {
   const t = useT();
@@ -87,29 +113,24 @@ export function EmojiPicker({ lang, onPick, onClose }: Props) {
 
       {!query ? (
         <div className="emoji-picker__tabs" role="tablist" aria-label={t("emoji.search")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "recent"}
-            className={`emoji-picker__tab ${tab === "recent" ? "is-active" : ""}`}
-            onClick={() => setTab("recent")}
-            title={t("emoji.recent")}
-            aria-label={t("emoji.recent")}
-          >
-            🕘
-          </button>
-          {CATEGORIES.map((category) => (
+          {([
+            ["recent", RECENT_ICON, t("emoji.recent")] as const,
+            ...CATEGORIES.map(
+              (category) =>
+                [category, CATEGORY_ICONS[category], t(CATEGORY_LABEL_KEYS[category])] as const,
+            ),
+          ]).map(([value, Icon, label]) => (
             <button
-              key={category}
+              key={value}
               type="button"
               role="tab"
-              aria-selected={tab === category}
-              className={`emoji-picker__tab ${tab === category ? "is-active" : ""}`}
-              onClick={() => setTab(category)}
-              title={t(CATEGORY_LABEL_KEYS[category])}
-              aria-label={t(CATEGORY_LABEL_KEYS[category])}
+              aria-selected={tab === value}
+              className={`emoji-picker__tab ${tab === value ? "is-active" : ""}`}
+              onClick={() => setTab(value)}
+              title={label}
+              aria-label={label}
             >
-              {firstEmojiOf(category)}
+              <Icon size={17} aria-hidden="true" />
             </button>
           ))}
         </div>
@@ -134,8 +155,4 @@ export function EmojiPicker({ lang, onPick, onClose }: Props) {
       </div>
     </div>
   );
-}
-
-function firstEmojiOf(category: Category): string {
-  return EMOJI.find((entry) => entry.c === category)?.e ?? "•";
 }
