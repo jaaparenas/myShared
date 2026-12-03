@@ -21,7 +21,7 @@
 
 ---
 
-## 🇬🇧 English
+## 🇨🇦 English
 
 ### What is myShared?
 
@@ -297,7 +297,7 @@ your `Downloads/myshared/` folder.
 
 ---
 
-## 🇪🇸 Español
+## 🇨🇴 Español
 
 ### ¿Qué es myShared?
 
